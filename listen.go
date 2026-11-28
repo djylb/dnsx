@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"syscall"
 )
 
 // ErrAddressInUse identifies a busy address from an injected listener.
@@ -102,7 +101,7 @@ func ListenLocal(c ListenConfig) (Listener, error) {
 			}
 			failure = err
 		}
-		if !errors.Is(failure, ErrAddressInUse) && !errors.Is(failure, syscall.EADDRINUSE) || c.Fallback.IsValid() {
+		if c.Fallback.IsValid() || !errors.Is(failure, ErrAddressInUse) && !isAddressInUse(failure) {
 			return out, failure
 		}
 		busy = append(busy, lo)
