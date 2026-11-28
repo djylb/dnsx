@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync"
@@ -61,11 +62,15 @@ func NewLoopbacks(c LoopbackConfig) (*Loopbacks, error) {
 		c.Prefix = netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 100, 0, 0}), 16)
 	}
 	c.Prefix = c.Prefix.Masked()
+	var invalid Errors
 	if !c.Prefix.Addr().Is4() || !c.Prefix.Addr().IsLoopback() || c.Prefix.Bits() < 8 || c.Prefix.Bits() > 30 {
-		return nil, &FieldError{Field: "prefix", Err: errors.New("must be an IPv4 loopback prefix with usable addresses")}
+		invalid = append(invalid, &FieldError{Field: "Prefix", Err: errors.New("must be an IPv4 loopback prefix with usable addresses")})
 	}
 	if c.Hold < 0 {
-		return nil, &FieldError{Field: "hold", Err: errors.New("must be nonnegative")}
+		invalid = append(invalid, &FieldError{Field: "Hold", Err: errors.New("must be nonnegative")})
+	}
+	if len(invalid) != 0 {
+		return nil, invalid
 	}
 	if c.Hold == 0 {
 		c.Hold = ReleaseHold
@@ -76,17 +81,26 @@ func NewLoopbacks(c LoopbackConfig) (*Loopbacks, error) {
 	initial := c.Initial
 	c.Initial = nil
 	l := &Loopbacks{cfg: c, byKey: make(map[LeaseKey]Lease), byIP: make(map[netip.Addr]LeaseKey), busy: make(map[netip.Addr]struct{})}
-	for _, a := range initial {
-		if !l.usable(a.Addr) {
-			return nil, &FieldError{Field: "initial", Err: errors.New("address outside usable pool")}
+	for i, a := range initial {
+		_, duplicateAddr := l.byIP[a.Addr]
+		_, duplicateKey := l.byKey[a.Key]
+		var err error
+		switch {
+		case !l.usable(a.Addr):
+			err = errors.New("address outside usable pool")
+		case duplicateAddr:
+			err = errors.New("duplicate address")
+		case duplicateKey:
+			err = errors.New("duplicate key")
+		default:
+			l.byKey[a.Key], l.byIP[a.Addr] = a, a.Key
 		}
-		if _, ok := l.byIP[a.Addr]; ok {
-			return nil, &FieldError{Field: "initial", Err: errors.New("duplicate address")}
+		if err != nil {
+			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Initial[%d]", i), Err: err})
 		}
-		if _, ok := l.byKey[a.Key]; ok {
-			return nil, &FieldError{Field: "initial", Err: errors.New("duplicate key")}
-		}
-		l.byKey[a.Key], l.byIP[a.Addr] = a, a.Key
+	}
+	if len(invalid) != 0 {
+		return nil, invalid
 	}
 	return l, nil
 }

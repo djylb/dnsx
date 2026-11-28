@@ -74,7 +74,7 @@ func TestNativeSystemDNS(t *testing.T) {
 	if _, err := Start(ServerConfig{Scope: owner, Addr: addr, UDP: pc, TCP: ln, OnQuery: resolver.Handle}); err != nil {
 		t.Fatal(err)
 	}
-	if err := system.Install(ctx, []string{suffix}); err != nil {
+	if err := system.Install(ctx, InstallOptions{Suffixes: []string{suffix}}); err != nil {
 		t.Fatal(err)
 	}
 	nativeDNSReadback(t, ctx, tag, suffix, addr)

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,12 +25,31 @@ const (
 	RCodeBadVersion RCode = 16
 )
 
-// Record types and the class answered.
+// Type is a DNS record type. Unknown types retain their wire value.
+type Type uint16
+
+// Address record types.
 const (
-	TypeA    = 1
-	TypeAAAA = 28
-	ClassIN  = 1
+	TypeA    Type = 1
+	TypeAAAA Type = 28
 )
+
+func (t Type) String() string {
+	switch t {
+	case TypeA:
+		return "A"
+	case TypeAAAA:
+		return "AAAA"
+	default:
+		return "TYPE" + strconv.Itoa(int(t))
+	}
+}
+
+// Class is a DNS record class.
+type Class uint16
+
+// ClassIN is the Internet class, the only class served by this codec.
+const ClassIN Class = 1
 
 // HeaderLen is the length of a DNS message header.
 const HeaderLen = 12
@@ -40,7 +60,7 @@ type Query struct {
 	// Name is the question's name: lower case, dotted, no final dot.
 	Name    string
 	ID      uint16
-	Type    uint16
+	Type    Type
 	udpSize uint16
 	edns    bool
 	rd      bool
@@ -86,13 +106,13 @@ func ParseQuery(b []byte) (Query, RCode, bool) {
 		labels = append(labels, label)
 		off += 1 + n
 	}
-	if off+4 > len(b) || binary.BigEndian.Uint16(b[off+2:]) != ClassIN {
+	if off+4 > len(b) || binary.BigEndian.Uint16(b[off+2:]) != uint16(ClassIN) {
 		return x, RCodeFormErr, true
 	}
 	if flags&0x0200 != 0 || binary.BigEndian.Uint16(b[6:]) != 0 || binary.BigEndian.Uint16(b[8:]) != 0 {
 		return x, RCodeFormErr, true
 	}
-	x.qname, x.Type = slices.Clone(b[HeaderLen:off]), binary.BigEndian.Uint16(b[off:])
+	x.qname, x.Type = slices.Clone(b[HeaderLen:off]), Type(binary.BigEndian.Uint16(b[off:]))
 	udpSize, version, edns, ok := queryUDPSize(b, off+4)
 	if !ok {
 		return x, RCodeFormErr, true
@@ -112,7 +132,9 @@ func Reply(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration) []byte {
 	return reply(x, rc, addrs, ttl, math.MaxUint16)
 }
 
-// ReplyUDP bounds the response to the query's advertised UDP size and sets TC if necessary.
+// ReplyUDP bounds the response to the query's UDP limit and sets TC if needed.
+// The default is 512 bytes. EDNS advertisements are clamped to 512–1232 bytes
+// to reduce IP fragmentation.
 func ReplyUDP(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration) []byte {
 	return reply(x, rc, addrs, ttl, int(max(x.udpSize, 512)))
 }
@@ -130,8 +152,8 @@ func reply(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration, limit int) 
 	}
 	binary.BigEndian.PutUint16(b[4:], 1)
 	b = append(b, x.qname...)
-	b = binary.BigEndian.AppendUint16(b, x.Type)
-	b = binary.BigEndian.AppendUint16(b, ClassIN)
+	b = binary.BigEndian.AppendUint16(b, uint16(x.Type))
+	b = binary.BigEndian.AppendUint16(b, uint16(ClassIN))
 	if x.edns {
 		limit -= 11
 	}
@@ -157,8 +179,8 @@ func reply(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration, limit int) 
 			break
 		}
 		b = append(b, 0xc0, HeaderLen) // the question's name
-		b = binary.BigEndian.AppendUint16(b, x.Type)
-		b = binary.BigEndian.AppendUint16(b, ClassIN)
+		b = binary.BigEndian.AppendUint16(b, uint16(x.Type))
+		b = binary.BigEndian.AppendUint16(b, uint16(ClassIN))
 		b = binary.BigEndian.AppendUint32(b, secs)
 		b = binary.BigEndian.AppendUint16(b, uint16(len(rdata)))
 		b = append(b, rdata...)
@@ -177,7 +199,7 @@ func NewQuery(q Question) ([]byte, error) {
 	binary.BigEndian.PutUint16(b[4:], 1)
 	if name != "" {
 		if !validName(name) {
-			return nil, &FieldError{Field: "name", Err: errors.New("invalid DNS name")}
+			return nil, &FieldError{Field: "Name", Err: errors.New("invalid DNS name")}
 		}
 		for label := range strings.SplitSeq(name, ".") {
 			b = append(b, byte(len(label)))
@@ -185,8 +207,8 @@ func NewQuery(q Question) ([]byte, error) {
 		}
 	}
 	b = append(b, 0)
-	b = binary.BigEndian.AppendUint16(b, q.Type)
-	return binary.BigEndian.AppendUint16(b, ClassIN), nil
+	b = binary.BigEndian.AppendUint16(b, uint16(q.Type))
+	return binary.BigEndian.AppendUint16(b, uint16(ClassIN)), nil
 }
 
 func validName(name string) bool {
@@ -265,7 +287,8 @@ func skipName(b []byte, off int) (int, bool) {
 	return 0, false
 }
 
-// LimitUDP truncates an oversized response to its question and sets TC.
+// LimitUDP truncates a response exceeding the same UDP limit as ReplyUDP
+// to its question and sets TC.
 func LimitUDP(q, response []byte) []byte {
 	x, _, ok := ParseQuery(q)
 	if !ok || len(response) <= int(x.udpSize) {

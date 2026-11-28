@@ -2,6 +2,7 @@ package dnsx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -52,12 +53,19 @@ func TestNativeLinuxBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	system, err := NewSystemDNS(SystemConfig{Instance: t.Name()})
+	opts := SystemConfig{Instance: t.Name()}
+	if backend == "resolvconf" {
+		if _, err := NewSystemDNS(opts); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("resolvconf available without opt-in: %v", err)
+		}
+		opts.AllowResolvconf = true
+	}
+	system, err := NewSystemDNS(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("backend %T", system.(*systemDNS).driver)
-	switch actual := system.(*systemDNS).driver.(type) {
+	t.Logf("backend %T", system.driver)
+	switch actual := system.driver.(type) {
 	case *linuxDNS:
 		if backend != "resolved" {
 			t.Fatalf("unexpected %T", actual)
@@ -90,7 +98,7 @@ func TestNativeLinuxBackend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := ListenLocal(ListenConfig{ServerConfig: ServerConfig{Scope: scope, OnQuery: zones.Handle}, Loopbacks: lb, System: system, OnListen: listen})
+	result, err := ListenLocal(ListenConfig{Scope: scope, OnQuery: zones.Handle, Loopbacks: lb, System: system, OnListen: listen})
 	if err != nil || result.System == nil {
 		t.Fatalf("listen: %v / %v", err, result.SystemError)
 	}
@@ -101,7 +109,7 @@ func TestNativeLinuxBackend(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := system.Install(ctx, []string{suffix}); err != nil {
+	if err := system.Install(ctx, InstallOptions{Suffixes: []string{suffix}}); err != nil {
 		t.Fatal(err)
 	}
 	check := func(name string, expected netip.Addr) {
@@ -127,6 +135,16 @@ func TestNativeLinuxBackend(t *testing.T) {
 	check("answer."+suffix, private)
 	if backend == "resolvconf" {
 		check("upstream.example.net", public)
+		// A standalone cleanup can restore the preceding configuration
+		// when the previous adapter never got to Close.
+		cleanup, err := NewSystemDNS(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cleanup.Sweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("recovered.example.net", public)
 	}
 	if err := system.Close(ctx); err != nil {
 		t.Fatal(err)

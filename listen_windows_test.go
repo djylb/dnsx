@@ -33,10 +33,10 @@ func TestListenLocalRetriesBusyTCPPortOnWindows(t *testing.T) {
 
 	var attempted []netip.AddrPort
 	result, err := ListenLocal(ListenConfig{
-		ServerConfig: ServerConfig{Scope: scope, OnQuery: func([]byte) ([]byte, bool) { return nil, false }},
-		Loopbacks:    pool,
-		Port:         busy.Port(),
-		Attempts:     2,
+		Scope: scope, OnQuery: func([]byte) ([]byte, bool) { return nil, false },
+		Loopbacks: pool,
+		Port:      busy.Port(),
+		Attempts:  2,
 		OnListen: func(ctx context.Context, ap netip.AddrPort) (net.PacketConn, net.Listener, error) {
 			attempted = append(attempted, ap)
 			pc, err := lc.ListenPacket(ctx, "udp4", ap.String())

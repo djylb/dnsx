@@ -20,7 +20,7 @@ type windowsDNS struct {
 	lo  netip.Addr
 }
 
-func newSystemDNS(c SystemConfig) (SystemDNS, error) {
+func newSystemDNS(c SystemConfig) (systemDriver, error) {
 	if _, err := exec.LookPath("powershell.exe"); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}

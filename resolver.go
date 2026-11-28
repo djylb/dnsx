@@ -13,7 +13,7 @@ import (
 type Question struct {
 	Name string
 	ID   uint16
-	Type uint16
+	Type Type
 }
 
 // Answer is the result of looking up a name inside a zone.
@@ -40,12 +40,12 @@ type Resolver struct {
 // Update replaces id's zone, or removes it if zone.Suffix is empty.
 func (r *Resolver) Update(id string, zone Zone) error {
 	if id == "" {
-		return &FieldError{Field: "id", Err: errors.New("must be nonempty")}
+		return &FieldError{Field: "ID", Err: errors.New("must be nonempty")}
 	}
 	if zone.Suffix != "" {
 		zone.Suffix = normalize(zone.Suffix)
 		if !validName(zone.Suffix) {
-			return &FieldError{Field: "suffix", Err: errors.New("invalid DNS suffix")}
+			return &FieldError{Field: "Zone.Suffix", Err: errors.New("invalid DNS suffix")}
 		}
 	}
 	r.mu.Lock()

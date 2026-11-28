@@ -13,7 +13,7 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-func wireQuery(t *testing.T, name string, typ uint16) []byte {
+func wireQuery(t *testing.T, name string, typ Type) []byte {
 	t.Helper()
 	q, err := NewQuery(Question{Name: name, Type: typ, ID: 7})
 	if err != nil {
@@ -149,7 +149,7 @@ func TestLoopbackLeaseHoldAndReload(t *testing.T) {
 func TestResolverFilesRestoreAfterConflict(t *testing.T) {
 	dir := t.TempDir()
 	driver := &resolverFiles{dir: dir, mark: "# owner\n"}
-	s := &systemDNS{driver: driver}
+	s := &System{driver: driver}
 	lo := netip.MustParseAddr("127.0.0.1")
 	if _, err := s.Open(t.Context(), lo); err != nil {
 		t.Fatal(err)
@@ -158,10 +158,10 @@ func TestResolverFilesRestoreAfterConflict(t *testing.T) {
 	if err := os.WriteFile(foreign, []byte("nameserver 192.0.2.1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Install(t.Context(), []string{"old.test"}); err != nil {
+	if err := s.Install(t.Context(), InstallOptions{Suffixes: []string{"old.test"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Install(t.Context(), []string{"new.test", "z.test"}); err == nil {
+	if err := s.Install(t.Context(), InstallOptions{Suffixes: []string{"new.test", "z.test"}}); err == nil {
 		t.Fatal("overwrote conflicting file")
 	}
 	for path, present := range map[string]bool{"old.test": true, "new.test": false, "z.test": true} {
@@ -170,7 +170,7 @@ func TestResolverFilesRestoreAfterConflict(t *testing.T) {
 			t.Fatalf("%s: %v", path, err)
 		}
 	}
-	if err := s.Install(t.Context(), []string{"../outside"}); !errors.Is(err, ErrInvalid) {
+	if err := s.Install(t.Context(), InstallOptions{Suffixes: []string{"../outside"}}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
 	if err := s.Close(t.Context()); err != nil {
@@ -179,5 +179,37 @@ func TestResolverFilesRestoreAfterConflict(t *testing.T) {
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 1 || files[0].Name() != "z.test" {
 		t.Fatalf("remaining %v, %v", files, err)
+	}
+}
+
+func TestLoopbackBusyAndReconsidered(t *testing.T) {
+	l, err := NewLoopbacks(LoopbackConfig{Prefix: netip.MustParsePrefix("127.100.0.0/30")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := l.Resolver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Busy(a)
+	if _, err := l.Resolver(); !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("busy pool: %v", err)
+	}
+	l.ReconsiderBusy([]netip.Addr{a})
+	if got, err := l.Resolver(); err != nil || a != got {
+		t.Fatalf("reconsidered %s: %v", got, err)
+	}
+}
+
+func TestLimitUDPClampsEDNSAdvertisement(t *testing.T) {
+	q := wireQuery(t, "edns.test", TypeA)
+	q[11] = 1
+	q = append(q, 0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0) // OPT advertises 4096 bytes
+	if got := LimitUDP(q, make([]byte, 1232)); len(got) != 1232 {
+		t.Fatalf("1232-byte reply became %d bytes", len(got))
+	}
+	got := LimitUDP(q, make([]byte, 1233))
+	if len(got) >= 1232 || got[2]&2 == 0 {
+		t.Fatalf("oversized reply length %d, flags %x", len(got), got[2:4])
 	}
 }

@@ -7,12 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
-	"slices"
-
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -25,8 +24,8 @@ type linuxDNS struct {
 	remove func() error
 }
 
-func newSystemDNS(c SystemConfig) (SystemDNS, error) {
-	var available []SystemDNS
+func newSystemDNS(c SystemConfig) (systemDriver, error) {
+	var available []systemDriver
 	why := resolvedHere("/proc")
 	if why == "" && routedrv.CanManageLinks() && usesResolved() {
 		if _, err := exec.LookPath("resolvectl"); err == nil {
@@ -46,11 +45,13 @@ func newSystemDNS(c SystemConfig) (SystemDNS, error) {
 			}
 		}
 	}
-	path, err := exec.LookPath("resolvconf")
-	if err == nil {
-		implementation, linkErr := filepath.EvalSymlinks(path)
-		if linkErr == nil && filepath.Base(implementation) != "resolvectl" && ownsResolvConf("/etc/resolv.conf") {
-			available = append(available, newResolvconf(c, path))
+	if c.AllowResolvconf {
+		path, err := exec.LookPath("resolvconf")
+		if err == nil {
+			implementation, linkErr := filepath.EvalSymlinks(path)
+			if linkErr == nil && filepath.Base(implementation) != "resolvectl" && ownsResolvConf("/etc/resolv.conf") {
+				available = append(available, newResolvconf(c, path))
+			}
 		}
 	}
 	switch len(available) {
@@ -76,8 +77,8 @@ func usesResolved() bool {
 }
 
 type linuxFallback struct {
-	active    SystemDNS
-	available []SystemDNS
+	active    systemDriver
+	available []systemDriver
 	mu        sync.RWMutex
 }
 
@@ -101,6 +102,10 @@ func (f *linuxFallback) Open(ctx context.Context, loopback netip.Addr) (netip.Ad
 		}
 		errs = append(errs, err)
 		if err := closeSystem(ctx, d); err != nil {
+			// Keep the driver reachable so Close can retry a partial Open.
+			f.mu.Lock()
+			f.active = d
+			f.mu.Unlock()
 			return netip.Addr{}, errors.Join(append(errs, err)...)
 		}
 	}
@@ -108,26 +113,39 @@ func (f *linuxFallback) Open(ctx context.Context, loopback netip.Addr) (netip.Ad
 }
 
 func (f *linuxFallback) Install(ctx context.Context, suffixes []string) error {
-	return f.active.Install(ctx, suffixes)
+	f.mu.RLock()
+	active := f.active
+	f.mu.RUnlock()
+	if active == nil {
+		return ErrClosed
+	}
+	return active.Install(ctx, suffixes)
 }
 
 func (f *linuxFallback) Close(ctx context.Context) error {
-	if f.active == nil {
+	f.mu.RLock()
+	active := f.active
+	f.mu.RUnlock()
+	if active == nil {
 		return nil
 	}
-	return f.active.Close(ctx)
+	if err := active.Close(ctx); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.active = nil
+	f.mu.Unlock()
+	return nil
 }
 
-func (f *linuxFallback) lookup(ctx context.Context, q []byte) ([]byte, bool) {
+func (f *linuxFallback) Forward(ctx context.Context, q []byte) ([]byte, bool) {
 	f.mu.RLock()
-	owner, ok := f.active.(interface {
-		lookup(context.Context, []byte) ([]byte, bool)
-	})
+	owner, ok := f.active.(SystemForwarder)
 	f.mu.RUnlock()
 	if !ok {
 		return nil, false
 	}
-	return owner.lookup(ctx, q)
+	return owner.Forward(ctx, q)
 }
 
 func newLinux(instance string) *linuxDNS {

@@ -13,15 +13,32 @@ callback and a separate handler per connection.
 - `Start` serves existing sockets. `ListenLocal` selects a resolver
   address, handles bind conflicts, and can fall back to loopback.
 - `NewSystemDNS` prepares scoped DNS changes on Linux, macOS, and Windows.
-  Call `Sweep` at startup with exclusive ownership of the instance key,
-  `Install` after binding, and `Close` on shutdown. Linux uses a
-  systemd-resolved link or a transient NetworkManager profile when its
-  DNS manager supports routing domains. On Linux hosts managed by
-  resolvconf, the local listener forwards names outside its zones over
-  the original resolver sockets. Supply `SystemConfig.OnDial` to select
-  an upstream path. macOS uses per-domain resolver files, and Windows
-  uses local NRPT rules. The caller can still serve queries at the local
-  listener when the system facility is unavailable.
+  Use the system adapter under an exclusive instance lock. Run `Sweep`,
+  then `ListenLocal`, then `Install` once the resolver is serving. If
+  opening the adapter directly, bind the address returned by `Open`.
+  System registration requires port 53. Withdraw registration with
+  `Close` before shutting down the listener.
+- Linux uses systemd-resolved or NetworkManager with routing-domain
+  support. The resolved backend uses `tunx/routedrv` to manage its
+  instance-tagged dummy link. macOS uses per-domain resolver files, and
+  Windows uses local NRPT rules.
+
+On Linux, set `SystemConfig.AllowResolvconf` to opt in to the exclusive
+resolvconf fallback. It replaces the machine-wide resolver and forwards
+queries outside local zones to the former upstream resolvers. Set
+`OnDial` to select their physical path. Keep the local query handler
+authoritative for private zones, including negative answers.
+
+With resolvconf, abrupt termination leaves the system resolver pointing
+to the stopped listener. Under the same exclusive instance lock, run
+`NewSystemDNS(SystemConfig{Instance: key, AllowResolvconf: true})` followed
+by `Sweep(ctx)` in the next startup or in a standalone cleanup command.
+Use the same instance key and a bounded context. `Sweep` does not need
+a running DNS listener.
+
+UDP serves up to `MaxInflight` queries concurrently (64 by default).
+When all slots are in use it drops the new datagram, allowing the client
+to retry. Query handlers and upstream forwarders may be called concurrently.
 
 ```go
 var resolver dnsx.Resolver

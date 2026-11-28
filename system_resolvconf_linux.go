@@ -103,9 +103,17 @@ func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) error {
 	return nil
 }
 
-func (r *resolvconfDNS) Close(ctx context.Context) error { return r.Sweep(ctx) }
+func (r *resolvconfDNS) Close(ctx context.Context) error {
+	if err := r.Sweep(ctx); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.upstream = nil
+	r.mu.Unlock()
+	return nil
+}
 
-func (r *resolvconfDNS) lookup(ctx context.Context, q []byte) ([]byte, bool) {
+func (r *resolvconfDNS) Forward(ctx context.Context, q []byte) ([]byte, bool) {
 	x, code, ok := ParseQuery(q)
 	if !ok {
 		return nil, false

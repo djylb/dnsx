@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"time"
+
+	"github.com/djylb/lifecycle"
+	"github.com/djylb/timeshim"
 )
 
 // ErrAddressInUse identifies a busy address from an injected listener.
@@ -13,16 +17,24 @@ var ErrAddressInUse = errors.New("dnsx: address in use")
 
 // ListenConfig configures the address and socket selection for a local resolver.
 type ListenConfig struct {
-	ServerConfig
-	Loopbacks *Loopbacks
-	System    SystemDNS
-	OnListen  func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error)
-	Fallback  netip.Addr
-	// Attempts bounds retries when candidate loopback addresses are busy.
+	Scope   *lifecycle.Scope
+	Clock   timeshim.Clock
+	OnQuery Handler
+	// OnTCPQuery optionally supplies a handler per TCP connection, as in ServerConfig.
+	OnTCPQuery func(net.Conn) Handler
+	OnListen   func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error)
+	Loopbacks  *Loopbacks
+	System     SystemDNS
+	Fallback   netip.Addr
+	Idle       time.Duration
+	// MaxInflight bounds concurrent UDP queries. Zero uses 64.
+	MaxInflight int
+	// Attempts bounds retries for busy loopbacks. Zero uses eight.
 	Attempts int
-	// FallbackOnBindError enables a local-only fallback when the platform's
-	// address could not be bound.
-	Port                uint16
+	// Port is the local listener port. Zero uses 53. System DNS requires 53.
+	Port uint16
+	// FallbackOnBindError enables a local-only retry when the system
+	// adapter's address differs from the candidate and could not be bound.
 	FallbackOnBindError bool
 }
 
@@ -35,16 +47,38 @@ type Listener struct {
 }
 
 // ListenLocal opens system DNS or falls back to a local resolver. When an
-// adapter opens successfully its caller owns Install and Close.
+// adapter opens successfully its caller owns Install and Close. Sweep the
+// adapter before calling ListenLocal. With a SystemForwarder, OnQuery must
+// answer every private query, including negative answers, and decline only
+// queries that may be forwarded to upstream resolvers.
 func ListenLocal(c ListenConfig) (Listener, error) {
-	if c.Scope == nil || c.OnQuery == nil || c.OnListen == nil || c.Loopbacks == nil {
-		return Listener{}, &FieldError{Field: "listener", Err: errors.New("scope, query handler, listen callback and loopback pool required")}
+	var invalid Errors
+	if c.Scope == nil {
+		invalid = append(invalid, required("Scope"))
+	}
+	if c.OnQuery == nil {
+		invalid = append(invalid, required("OnQuery"))
+	}
+	if c.OnListen == nil {
+		invalid = append(invalid, required("OnListen"))
+	}
+	if c.Loopbacks == nil {
+		invalid = append(invalid, required("Loopbacks"))
 	}
 	if c.Attempts < 0 {
-		return Listener{}, &FieldError{Field: "attempts", Err: errors.New("must be nonnegative")}
+		invalid = append(invalid, &FieldError{Field: "Attempts", Err: errors.New("must be nonnegative")})
 	}
 	if c.Fallback.IsValid() && !c.Fallback.IsLoopback() {
-		return Listener{}, &FieldError{Field: "fallback", Err: errors.New("must be loopback")}
+		invalid = append(invalid, &FieldError{Field: "Fallback", Err: errors.New("must be loopback")})
+	}
+	invalid = append(invalid, serverLimits(c.Idle, c.MaxInflight)...)
+	if c.System != nil {
+		if e := systemPortError(c.Port); e != nil {
+			invalid = append(invalid, e)
+		}
+	}
+	if len(invalid) != 0 {
+		return Listener{}, invalid
 	}
 	if c.Attempts == 0 {
 		c.Attempts = 8
@@ -73,28 +107,35 @@ func ListenLocal(c ListenConfig) (Listener, error) {
 		if c.System != nil {
 			a, err := c.System.Open(ctx, lo)
 			if err != nil {
-				out.SystemError = errors.Join(err, closeSystem(ctx, c.System))
+				cleanupErr := closeSystem(ctx, c.System)
+				out.SystemError = errors.Join(err, cleanupErr)
+				if cleanupErr != nil {
+					return out, out.SystemError
+				}
 				c.System = nil
 			} else {
 				addr = a
 			}
 		}
 		ap := netip.AddrPortFrom(addr, c.Port)
-		server, err := startLocal(c, ctx, ap)
+		server, err := startLocal(ctx, c, ap)
 		if err == nil {
 			out.Server, out.System, out.Addr = server, c.System, ap
 			return out, nil
 		}
 		cleanupErr := closeSystem(ctx, c.System)
 		failure = errors.Join(err, cleanupErr)
+		if cleanupErr != nil {
+			return out, failure
+		}
 		if addr != lo {
-			if !c.FallbackOnBindError || cleanupErr != nil {
+			if !c.FallbackOnBindError {
 				return out, failure
 			}
 			out.SystemError = failure
 			c.System = nil
 			ap = netip.AddrPortFrom(lo, c.Port)
-			server, err = startLocal(c, ctx, ap)
+			server, err = startLocal(ctx, c, ap)
 			if err == nil {
 				out.Server, out.Addr = server, ap
 				return out, nil
@@ -112,25 +153,20 @@ func ListenLocal(c ListenConfig) (Listener, error) {
 	return out, failure
 }
 
-func startLocal(c ListenConfig, ctx context.Context, ap netip.AddrPort) (*Server, error) {
+func startLocal(ctx context.Context, c ListenConfig, ap netip.AddrPort) (*Server, error) {
 	pc, ln, err := c.OnListen(ctx, ap)
 	if err != nil {
+		closeSockets(pc, ln)
 		return nil, fmt.Errorf("dnsx: listen %s: %w", ap, err)
 	}
-	c.UDP, c.TCP, c.Addr = pc, ln, ap.Addr()
-	if system, ok := c.System.(*systemDNS); ok {
-		original := c.OnQuery
-		c.OnQuery = func(q []byte) ([]byte, bool) {
-			if answer, ok := original(q); ok {
-				return answer, true
-			}
-			return system.lookup(ctx, q)
-		}
-	}
-	return Start(c.ServerConfig)
+	forward, _ := c.System.(SystemForwarder)
+	return start(ServerConfig{
+		Scope: c.Scope, Clock: c.Clock, UDP: pc, TCP: ln, Addr: ap.Addr(),
+		OnQuery: c.OnQuery, OnTCPQuery: c.OnTCPQuery, Idle: c.Idle, MaxInflight: c.MaxInflight,
+	}, forward)
 }
 
-func closeSystem(ctx context.Context, system SystemDNS) error {
+func closeSystem(ctx context.Context, system interface{ Close(context.Context) error }) error {
 	if system == nil {
 		return nil
 	}

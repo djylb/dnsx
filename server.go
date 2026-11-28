@@ -8,21 +8,23 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/djylb/lifecycle"
 	"github.com/djylb/timeshim"
 )
 
-// Handler answers one DNS query; ok false: not its to answer (refused).
+// Handler answers one DNS query or returns false to decline it. Calls may
+// overlap. The query buffer is valid for the duration of the call.
 type Handler func(q []byte) (resp []byte, ok bool)
 
 // tcpIdle bounds how long a DNS-over-TCP connection waits for its next
 // query (RFC 7766 §6.2.3 suggests seconds).
 const tcpIdle = 10 * time.Second
 
-// ServerConfig configures the DNS listener. Start owns the passed
-// sockets after validation and closes them when the server stops.
+// ServerConfig configures the DNS listener.
 type ServerConfig struct {
 	Scope   *lifecycle.Scope
 	Clock   timeshim.Clock
@@ -34,6 +36,9 @@ type ServerConfig struct {
 	// handler refuses the connection. The default admits local peers.
 	OnTCPQuery func(net.Conn) Handler
 	Idle       time.Duration
+	// MaxInflight bounds concurrent UDP queries. Excess datagrams are dropped.
+	// Zero uses 64.
+	MaxInflight int
 }
 
 func fromLocal(a net.Addr, server netip.Addr) bool {
@@ -51,16 +56,57 @@ func fromLocal(a net.Addr, server netip.Addr) bool {
 // Server is a running UDP and optional TCP resolver.
 type Server struct{ scope *lifecycle.Scope }
 
-// Start starts serving on the supplied sockets in a child of the scope.
-func Start(c ServerConfig) (*Server, error) {
-	if c.Scope == nil || c.UDP == nil && c.TCP == nil {
-		return nil, &FieldError{Field: "server", Err: errors.New("scope and at least one socket are required")}
+// Start serves on the supplied sockets in a child of the scope. Ownership
+// of both sockets transfers on entry, including when validation fails.
+func Start(c ServerConfig) (*Server, error) { return start(c, nil) }
+
+func required(field string) *FieldError {
+	return &FieldError{Field: field, Err: errors.New("required")}
+}
+
+func serverLimits(idle time.Duration, maxInflight int) Errors {
+	var invalid Errors
+	if idle < 0 {
+		invalid = append(invalid, &FieldError{Field: "Idle", Err: errors.New("must be nonnegative")})
 	}
-	if (c.UDP != nil || c.TCP != nil && c.OnTCPQuery == nil) && (c.OnQuery == nil || !c.Addr.IsValid()) {
-		return nil, &FieldError{Field: "server", Err: errors.New("address and query handler are required for local DNS")}
+	if maxInflight < 0 {
+		invalid = append(invalid, &FieldError{Field: "MaxInflight", Err: errors.New("must be nonnegative")})
 	}
-	if c.Idle < 0 {
-		return nil, &FieldError{Field: "idle", Err: errors.New("must be nonnegative")}
+	return invalid
+}
+
+func closeSockets(udp net.PacketConn, tcp net.Listener) {
+	if udp != nil {
+		_ = udp.Close()
+	}
+	if tcp != nil {
+		_ = tcp.Close()
+	}
+}
+
+func start(c ServerConfig, forward SystemForwarder) (*Server, error) {
+	closeAll := sync.OnceFunc(func() { closeSockets(c.UDP, c.TCP) })
+	invalid := serverLimits(c.Idle, c.MaxInflight)
+	if c.Scope == nil {
+		invalid = append(invalid, required("Scope"))
+	}
+	if c.UDP == nil && c.TCP == nil {
+		invalid = append(invalid, &FieldError{Field: "UDP", Err: errors.New("at least one UDP or TCP socket is required")})
+	}
+	if c.UDP != nil || c.TCP != nil && c.OnTCPQuery == nil {
+		if c.OnQuery == nil {
+			invalid = append(invalid, required("OnQuery"))
+		}
+		if !c.Addr.IsValid() {
+			invalid = append(invalid, required("Addr"))
+		}
+	}
+	if len(invalid) != 0 {
+		closeAll()
+		return nil, invalid
+	}
+	if c.MaxInflight == 0 {
+		c.MaxInflight = 64
 	}
 	if c.Clock == nil {
 		c.Clock = timeshim.Real
@@ -69,31 +115,28 @@ func Start(c ServerConfig) (*Server, error) {
 		c.Idle = tcpIdle
 	}
 	sc, err := c.Scope.Child("dnsx", lifecycle.CancelOnError())
-	closeSockets := func() {
-		if c.UDP != nil {
-			_ = c.UDP.Close()
-		}
-		if c.TCP != nil {
-			_ = c.TCP.Close()
-		}
-	}
 	if err != nil {
-		closeSockets()
+		closeAll()
 		return nil, fmt.Errorf("dnsx: %w", err)
 	}
-	context.AfterFunc(sc.Context(), closeSockets)
-	if c.UDP != nil {
+	err = sc.Go("dnsx.close", func(ctx context.Context) error {
+		<-ctx.Done()
+		closeAll()
+		return nil
+	})
+	if err == nil && c.UDP != nil {
 		err = sc.Go("dnsx.udp", func(ctx context.Context) error {
-			return serveUDP(ctx, c.UDP, c.Addr, c.OnQuery)
+			return serveUDP(ctx, sc, c, forward)
 		})
 	}
 	if err == nil && c.TCP != nil {
 		err = sc.Go("dnsx.tcp", func(ctx context.Context) error {
-			return serveTCP(ctx, sc, c)
+			return serveTCP(ctx, sc, c, forward)
 		})
 	}
 	if err != nil {
 		sc.Close(err)
+		closeAll()
 		<-sc.Finished()
 		return nil, fmt.Errorf("dnsx: %w", err)
 	}
@@ -118,9 +161,14 @@ func (s *Server) Err() error {
 	return nil
 }
 
-func respond(q []byte, h Handler) []byte {
+func respond(ctx context.Context, q []byte, h Handler, forward SystemForwarder) []byte {
 	if r, ok := h(q); ok {
 		return r
+	}
+	if forward != nil {
+		if r, ok := forward.Forward(ctx, q); ok {
+			return r
+		}
 	}
 	x, _, ok := ParseQuery(q)
 	if !ok {
@@ -129,7 +177,9 @@ func respond(q []byte, h Handler) []byte {
 	return Reply(x, RCodeRefused, nil, 0)
 }
 
-func serveUDP(ctx context.Context, pc net.PacketConn, server netip.Addr, h Handler) error {
+func serveUDP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig, forward SystemForwarder) error {
+	pc := config.UDP
+	inflight := make(chan struct{}, config.MaxInflight)
 	buf := make([]byte, 65535)
 	for {
 		n, from, err := pc.ReadFrom(buf)
@@ -139,16 +189,29 @@ func serveUDP(ctx context.Context, pc net.PacketConn, server netip.Addr, h Handl
 			}
 			return fmt.Errorf("dnsx: read UDP: %w", err)
 		}
-		if !fromLocal(from, server) {
+		if !fromLocal(from, config.Addr) {
 			continue
 		}
-		if r := respond(buf[:n], h); r != nil {
-			_, _ = pc.WriteTo(LimitUDP(buf[:n], r), from)
+		select {
+		case inflight <- struct{}{}:
+		default:
+			continue
+		}
+		q := slices.Clone(buf[:n])
+		if err := sc.Go("dnsx.udp.query", func(ctx context.Context) error {
+			defer func() { <-inflight }()
+			if r := respond(ctx, q, config.OnQuery, forward); r != nil {
+				_, _ = pc.WriteTo(LimitUDP(q, r), from)
+			}
+			return nil
+		}); err != nil {
+			<-inflight
+			return nil
 		}
 	}
 }
 
-func serveTCP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig) error {
+func serveTCP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig, forward SystemForwarder) error {
 	for {
 		c, err := config.TCP.Accept()
 		if err != nil {
@@ -171,7 +234,7 @@ func serveTCP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig) err
 		if sc.Go("dnsx.tcp.conn", func(ctx context.Context) error {
 			stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 			defer stop()
-			serveConn(config, c, handler)
+			serveConn(ctx, config, c, handler, forward)
 			return nil
 		}) != nil {
 			_ = c.Close()
@@ -180,7 +243,7 @@ func serveTCP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig) err
 }
 
 // serveConn answers the length-prefixed queries of one TCP connection.
-func serveConn(config ServerConfig, c net.Conn, handler Handler) {
+func serveConn(ctx context.Context, config ServerConfig, c net.Conn, handler Handler, forward SystemForwarder) {
 	defer func() { _ = c.Close() }()
 	var hdr [2]byte
 	for {
@@ -194,7 +257,7 @@ func serveConn(config ServerConfig, c net.Conn, handler Handler) {
 		if _, err := io.ReadFull(c, q); err != nil {
 			return
 		}
-		r := respond(q, handler)
+		r := respond(ctx, q, handler, forward)
 		if r == nil || len(r) > 65535 {
 			return
 		}

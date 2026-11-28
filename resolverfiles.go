@@ -34,7 +34,7 @@ func (d *resolverFiles) Install(ctx context.Context, suffixes []string) error {
 			return err
 		}
 		if !validName(suffix) {
-			return &FieldError{Field: "suffixes", Err: errors.New("invalid DNS suffix")}
+			return &FieldError{Field: "Suffixes", Err: errors.New("invalid DNS suffix")}
 		}
 		if err := d.ensure(suffix); err != nil {
 			return err
