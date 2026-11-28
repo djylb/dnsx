@@ -119,6 +119,15 @@ func startLocal(c ListenConfig, ctx context.Context, ap netip.AddrPort) (*Server
 		return nil, fmt.Errorf("dnsx: listen %s: %w", ap, err)
 	}
 	c.UDP, c.TCP, c.Addr = pc, ln, ap.Addr()
+	if system, ok := c.System.(*systemDNS); ok {
+		original := c.OnQuery
+		c.OnQuery = func(q []byte) ([]byte, bool) {
+			if answer, ok := original(q); ok {
+				return answer, true
+			}
+			return system.lookup(ctx, q)
+		}
+	}
 	return Start(c.ServerConfig)
 }
 

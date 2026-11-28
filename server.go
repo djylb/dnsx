@@ -30,7 +30,10 @@ type ServerConfig struct {
 	TCP     net.Listener
 	Addr    netip.Addr
 	OnQuery Handler
-	Idle    time.Duration
+	// OnTCPQuery admits a TCP connection and supplies its handler. A nil
+	// handler refuses the connection. The default admits local peers.
+	OnTCPQuery func(net.Conn) Handler
+	Idle       time.Duration
 }
 
 func fromLocal(a net.Addr, server netip.Addr) bool {
@@ -50,8 +53,11 @@ type Server struct{ scope *lifecycle.Scope }
 
 // Start starts serving on the supplied sockets in a child of the scope.
 func Start(c ServerConfig) (*Server, error) {
-	if c.Scope == nil || c.UDP == nil || c.OnQuery == nil || !c.Addr.IsValid() {
-		return nil, &FieldError{Field: "server", Err: errors.New("scope, UDP socket, address and query handler are required")}
+	if c.Scope == nil || c.UDP == nil && c.TCP == nil {
+		return nil, &FieldError{Field: "server", Err: errors.New("scope and at least one socket are required")}
+	}
+	if (c.UDP != nil || c.TCP != nil && c.OnTCPQuery == nil) && (c.OnQuery == nil || !c.Addr.IsValid()) {
+		return nil, &FieldError{Field: "server", Err: errors.New("address and query handler are required for local DNS")}
 	}
 	if c.Idle < 0 {
 		return nil, &FieldError{Field: "idle", Err: errors.New("must be nonnegative")}
@@ -64,7 +70,9 @@ func Start(c ServerConfig) (*Server, error) {
 	}
 	sc, err := c.Scope.Child("dnsx", lifecycle.CancelOnError())
 	closeSockets := func() {
-		_ = c.UDP.Close()
+		if c.UDP != nil {
+			_ = c.UDP.Close()
+		}
 		if c.TCP != nil {
 			_ = c.TCP.Close()
 		}
@@ -74,9 +82,11 @@ func Start(c ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("dnsx: %w", err)
 	}
 	context.AfterFunc(sc.Context(), closeSockets)
-	err = sc.Go("dnsx.udp", func(ctx context.Context) error {
-		return serveUDP(ctx, c.UDP, c.Addr, c.OnQuery)
-	})
+	if c.UDP != nil {
+		err = sc.Go("dnsx.udp", func(ctx context.Context) error {
+			return serveUDP(ctx, c.UDP, c.Addr, c.OnQuery)
+		})
+	}
 	if err == nil && c.TCP != nil {
 		err = sc.Go("dnsx.tcp", func(ctx context.Context) error {
 			return serveTCP(ctx, sc, c)
@@ -147,14 +157,21 @@ func serveTCP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig) err
 			}
 			return fmt.Errorf("dnsx: accept TCP: %w", err)
 		}
-		if !fromLocal(c.RemoteAddr(), config.Addr) {
+		handler := config.OnQuery
+		switch {
+		case config.OnTCPQuery != nil:
+			handler = config.OnTCPQuery(c)
+		case !fromLocal(c.RemoteAddr(), config.Addr):
+			handler = nil
+		}
+		if handler == nil {
 			_ = c.Close()
 			continue
 		}
 		if sc.Go("dnsx.tcp.conn", func(ctx context.Context) error {
 			stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 			defer stop()
-			serveConn(config, c)
+			serveConn(config, c, handler)
 			return nil
 		}) != nil {
 			_ = c.Close()
@@ -163,7 +180,7 @@ func serveTCP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig) err
 }
 
 // serveConn answers the length-prefixed queries of one TCP connection.
-func serveConn(config ServerConfig, c net.Conn) {
+func serveConn(config ServerConfig, c net.Conn, handler Handler) {
 	defer func() { _ = c.Close() }()
 	var hdr [2]byte
 	for {
@@ -177,7 +194,7 @@ func serveConn(config ServerConfig, c net.Conn) {
 		if _, err := io.ReadFull(c, q); err != nil {
 			return
 		}
-		r := respond(q, config.OnQuery)
+		r := respond(q, handler)
 		if r == nil || len(r) > 65535 {
 			return
 		}

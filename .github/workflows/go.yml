@@ -29,6 +29,37 @@ jobs:
           go test -race -c -o "$RUNNER_TEMP/dnsx.test" .
           sudo unshare --net env DNSX_PRIVILEGED_CI=1 "$RUNNER_TEMP/dnsx.test" -test.run '^TestNativeDummyLifecycle$' -test.v -test.timeout=60s
 
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run native tests as root
+        if: runner.os == 'macOS'
+        run: |
+          go test -race -c -o "$RUNNER_TEMP/dnsx.test" .
+          sudo env DNSX_PRIVILEGED_CI=1 "$RUNNER_TEMP/dnsx.test" -test.v -test.run '^(TestNativeSystemDNS)$' -test.timeout=90s
+      - name: Run native tests as administrator
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DNSX_PRIVILEGED_CI: '1'
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'This job requires an elevated runner.'
+          }
+          go test -race -count=1 -v -run '^(TestNativeSystemDNS)$' -timeout=90s .
+
   checks:
     strategy:
       fail-fast: false

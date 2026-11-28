@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -27,14 +28,19 @@ type SystemDNS interface {
 }
 
 // SystemConfig identifies the OS resolver rules belonging to an instance.
-type SystemConfig struct{ Instance string }
+type SystemConfig struct {
+	// OnDial opens an upstream socket for a global resolver backend.
+	// Its caller can bind the socket to the original physical path.
+	OnDial   func(context.Context, string, string) (net.Conn, error)
+	Instance string
+}
 
 // NewSystemDNS creates an adapter for the host resolver.
 func NewSystemDNS(c SystemConfig) (SystemDNS, error) {
 	if c.Instance == "" {
 		return nil, &FieldError{Field: "instance", Err: errors.New("must be nonempty")}
 	}
-	driver, err := newSystemDNS(c.Instance)
+	driver, err := newSystemDNS(c)
 	if err != nil {
 		return nil, err
 	}
@@ -119,4 +125,16 @@ func wrapSystemError(err error) error {
 		return nil
 	}
 	return fmt.Errorf("dnsx: system DNS: %w", err)
+}
+
+// Lookup handles the original resolvers when the platform has only a
+// global DNS registration facility. Scoped backends return no match.
+func (s *systemDNS) lookup(ctx context.Context, message []byte) ([]byte, bool) {
+	f, ok := s.driver.(interface {
+		lookup(context.Context, []byte) ([]byte, bool)
+	})
+	if !ok {
+		return nil, false
+	}
+	return f.lookup(ctx, message)
 }

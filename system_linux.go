@@ -6,11 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"path/filepath"
+	"slices"
 
 	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/djylb/tunx/routedrv"
 )
@@ -21,17 +25,109 @@ type linuxDNS struct {
 	remove func() error
 }
 
-func newSystemDNS(instance string) (SystemDNS, error) {
-	if why := resolvedHere("/proc"); why != "" {
-		return nil, fmt.Errorf("%w: %s", ErrUnavailable, why)
+func newSystemDNS(c SystemConfig) (SystemDNS, error) {
+	var available []SystemDNS
+	why := resolvedHere("/proc")
+	if why == "" && routedrv.CanManageLinks() && usesResolved() {
+		if _, err := exec.LookPath("resolvectl"); err == nil {
+			available = append(available, newLinux(c.Instance))
+		}
 	}
-	if !routedrv.CanManageLinks() {
-		return nil, fmt.Errorf("%w: no CAP_NET_ADMIN", ErrUnavailable)
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	if inNamespace("/proc", "NetworkManager") == "" {
+		if mode, err := command(ctx, nil, "busctl", "get-property", "org.freedesktop.NetworkManager",
+			"/org/freedesktop/NetworkManager/DnsManager", "org.freedesktop.NetworkManager.DnsManager", "Mode"); err == nil {
+			switch strings.TrimSpace(string(mode)) {
+			case `s "dnsmasq"`, `s "systemd-resolved"`:
+				if _, err := exec.LookPath("nmcli"); err == nil {
+					available = append(available, newNetworkManager(c.Instance))
+				}
+			}
+		}
 	}
-	if _, err := exec.LookPath("resolvectl"); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	path, err := exec.LookPath("resolvconf")
+	if err == nil {
+		implementation, linkErr := filepath.EvalSymlinks(path)
+		if linkErr == nil && filepath.Base(implementation) != "resolvectl" && ownsResolvConf("/etc/resolv.conf") {
+			available = append(available, newResolvconf(c, path))
+		}
 	}
-	return newLinux(instance), nil
+	switch len(available) {
+	case 0:
+		if why != "" {
+			return nil, fmt.Errorf("%w: %s", ErrUnavailable, why)
+		}
+		return nil, fmt.Errorf("%w: no active supported Linux resolver backend", ErrUnavailable)
+	case 1:
+		return available[0], nil
+	default:
+		return &linuxFallback{available: available}, nil
+	}
+}
+
+func usesResolved() bool {
+	servers, err := readNameservers()
+	if err != nil {
+		return false
+	}
+	return slices.Contains(servers, netip.AddrFrom4([4]byte{127, 0, 0, 53})) ||
+		slices.Contains(servers, netip.AddrFrom4([4]byte{127, 0, 0, 54}))
+}
+
+type linuxFallback struct {
+	active    SystemDNS
+	available []SystemDNS
+	mu        sync.RWMutex
+}
+
+func (f *linuxFallback) Sweep(ctx context.Context) error {
+	var errs []error
+	for _, d := range f.available {
+		errs = append(errs, d.Sweep(ctx))
+	}
+	return errors.Join(errs...)
+}
+
+func (f *linuxFallback) Open(ctx context.Context, loopback netip.Addr) (netip.Addr, error) {
+	var errs []error
+	for _, d := range f.available {
+		a, err := d.Open(ctx, loopback)
+		if err == nil {
+			f.mu.Lock()
+			f.active = d
+			f.mu.Unlock()
+			return a, nil
+		}
+		errs = append(errs, err)
+		if err := closeSystem(ctx, d); err != nil {
+			return netip.Addr{}, errors.Join(append(errs, err)...)
+		}
+	}
+	return netip.Addr{}, errors.Join(errs...)
+}
+
+func (f *linuxFallback) Install(ctx context.Context, suffixes []string) error {
+	return f.active.Install(ctx, suffixes)
+}
+
+func (f *linuxFallback) Close(ctx context.Context) error {
+	if f.active == nil {
+		return nil
+	}
+	return f.active.Close(ctx)
+}
+
+func (f *linuxFallback) lookup(ctx context.Context, q []byte) ([]byte, bool) {
+	f.mu.RLock()
+	owner, ok := f.active.(interface {
+		lookup(context.Context, []byte) ([]byte, bool)
+	})
+	f.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	return owner.lookup(ctx, q)
 }
 
 func newLinux(instance string) *linuxDNS {
@@ -49,14 +145,20 @@ const resolvedComm = "systemd-resolve"
 // index up in its own namespace: from another namespace (a container or
 // netns sharing the host's /run) the settings would land on whatever host
 // link has that index. proc is the procfs root.
-func resolvedHere(proc string) string {
+func resolvedHere(proc string) string { return inNamespace(proc, resolvedComm) }
+
+func inNamespace(proc, process string) string {
+	name := process
+	if process == resolvedComm {
+		name = "systemd-resolved"
+	}
 	self, err := os.Readlink(proc + "/self/ns/net")
 	if err != nil {
 		return "network namespace unknown: " + err.Error()
 	}
 	ents, err := os.ReadDir(proc)
 	if err != nil {
-		return "systemd-resolved not found: " + err.Error()
+		return name + " not found: " + err.Error()
 	}
 	found := false
 	for _, e := range ents {
@@ -64,22 +166,22 @@ func resolvedHere(proc string) string {
 			continue
 		}
 		comm, err := os.ReadFile(proc + "/" + e.Name() + "/comm")
-		if err != nil || strings.TrimSpace(string(comm)) != resolvedComm {
+		if err != nil || strings.TrimSpace(string(comm)) != process {
 			continue
 		}
 		found = true
 		ns, err := os.Readlink(proc + "/" + e.Name() + "/ns/net")
 		if err != nil {
-			return "network namespace of systemd-resolved unknown: " + err.Error()
+			return "network namespace of " + name + " unknown: " + err.Error()
 		}
 		if ns == self {
 			return ""
 		}
 	}
 	if found {
-		return "systemd-resolved runs in another network namespace"
+		return name + " runs in another network namespace"
 	}
-	return "systemd-resolved is not running here"
+	return name + " is not running here"
 }
 
 // Sweep deletes the link a previous run of this instance left.
@@ -129,11 +231,18 @@ func (l *linuxDNS) Close(context.Context) error {
 }
 
 func resolvectl(ctx context.Context, args ...string) error {
+	_, err := command(ctx, nil, "resolvectl", args...)
+	return err
+}
+
+func command(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "resolvectl", args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = stdin
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return errors.New("resolvectl " + strings.Join(args, " ") + ": " + strings.TrimSpace(string(out)) + ": " + err.Error())
+		return out, fmt.Errorf("%s %s: %s: %w", name, strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
-	return nil
+	return out, nil
 }

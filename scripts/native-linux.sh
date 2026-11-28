@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+
+kind=$1
+work=$2
+if [ "${DNSX_PRIVATE_NETNS:-}" != 1 ]; then
+    exec unshare --net --mount --propagation private env DNSX_PRIVATE_NETNS=1 bash "$0" "$@"
+fi
+mkdir -p "$work"
+mount -t tmpfs -o mode=755 tmpfs /run
+mkdir -p /run/dbus /run/systemd/resolve
+ip link set lo up
+dbus_pid=''
+daemon_pid=''
+cleanup() {
+    if [ -n "$daemon_pid" ]; then kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true; fi
+    if [ -n "$dbus_pid" ]; then kill "$dbus_pid" 2>/dev/null || true; wait "$dbus_pid" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+case "$kind" in
+    resolved)
+        chown systemd-resolve:systemd-resolve /run/systemd/resolve
+        dbus-daemon --system --nofork --nopidfile >"$work/dbus.log" 2>&1 & dbus_pid=$!
+        while [ ! -S /run/dbus/system_bus_socket ]; do kill -0 "$dbus_pid"; done
+        /usr/lib/systemd/systemd-resolved >"$work/resolved.log" 2>&1 & daemon_pid=$!
+        while ! resolvectl status >/dev/null 2>&1; do kill -0 "$daemon_pid"; done
+        ;;
+    nm)
+        root=${DNSX_NM_ROOT:?NetworkManager package root required}
+        export PATH="$root/usr/bin:$root/usr/sbin:$PATH"
+        export LD_LIBRARY_PATH="$root/usr/lib/x86_64-linux-gnu"
+        mkdir -p "$work/system.d" /run/NetworkManager
+        cp /usr/share/dbus-1/system.d/*.conf "$work/system.d/"
+        cp "$root"/usr/share/dbus-1/system.d/*.conf "$work/system.d/"
+        mount --bind "$work/system.d" /usr/share/dbus-1/system.d
+        touch /run/systemd/resolve/stub-resolv.conf
+        cat >"$work/nm.conf" <<'CONF'
+[main]
+dns=dnsmasq
+rc-manager=file
+no-auto-default=*
+[logging]
+level=INFO
+CONF
+        dbus-daemon --system --nofork --nopidfile >"$work/dbus.log" 2>&1 & dbus_pid=$!
+        while [ ! -S /run/dbus/system_bus_socket ]; do kill -0 "$dbus_pid"; done
+        NetworkManager --no-daemon --config "$work/nm.conf" --state-file /run/NetworkManager/nm-state >"$work/nm.log" 2>&1 & daemon_pid=$!
+        while ! nmcli general status >/dev/null 2>&1; do kill -0 "$daemon_pid"; done
+        rm /run/systemd/resolve/stub-resolv.conf
+        touch /run/NetworkManager/resolv.conf
+        ln -s /run/NetworkManager/resolv.conf /run/systemd/resolve/stub-resolv.conf
+        ;;
+    resolvconf)
+        root=${DNSX_RESOLVCONF_ROOT:?resolvconf package root required}
+        export PATH="$root/sbin:$PATH"
+        mount --bind "$root/etc/resolvconf" /etc/resolvconf
+        mkdir -p "$work/lib-up" "$work/lib-work"
+        mount -t overlay overlay -o lowerdir=/usr/lib,upperdir="$work/lib-up",workdir="$work/lib-work" /usr/lib
+        cp -r "$root/lib/resolvconf" /lib/
+        mkdir -p /run/resolvconf
+        touch /run/resolvconf/enable-updates
+        ln -s /run/resolvconf/resolv.conf /run/systemd/resolve/stub-resolv.conf
+        printf 'nameserver 127.0.0.1\n' | resolvconf -a eth0.baseline
+        ip link add smoke-dummy type dummy
+        ip addr add 192.0.2.253/32 dev smoke-dummy
+        ip link set smoke-dummy up
+        ;;
+    *) printf "unknown backend %s\n" "$kind" >&2; exit 2 ;;
+esac
+cat /etc/resolv.conf
+DNSX_LINUX_BACKEND=$kind "${DNSX_TEST_BINARY:?test binary required}" -test.v -test.run '^TestNativeLinuxBackend$' -test.timeout=28s

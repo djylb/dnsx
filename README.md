@@ -3,7 +3,8 @@
 A DNS address-record codec and a local split-DNS resolver. The codec
 handles one IN question at a time, encodes A and AAAA responses, and
 honors UDP size limits. The server accepts UDP and length-prefixed TCP
-queries from the local host.
+queries from the local host. A TCP-only listener can supply an admission
+callback and a separate handler per connection.
 
 - `Resolver` registers zones by owner and chooses the most specific suffix.
   The first registration wins when two owners register the same suffix.
@@ -14,7 +15,11 @@ queries from the local host.
 - `NewSystemDNS` prepares scoped DNS changes on Linux, macOS, and Windows.
   Call `Sweep` at startup with exclusive ownership of the instance key,
   `Install` after binding, and `Close` on shutdown. Linux uses a
-  systemd-resolved link, macOS uses per-domain resolver files, and Windows
+  systemd-resolved link or a transient NetworkManager profile when its
+  DNS manager supports routing domains. On Linux hosts managed by
+  resolvconf, the local listener forwards names outside its zones over
+  the original resolver sockets. Supply `SystemConfig.OnDial` to select
+  an upstream path. macOS uses per-domain resolver files, and Windows
   uses local NRPT rules. The caller can still serve queries at the local
   listener when the system facility is unavailable.
 

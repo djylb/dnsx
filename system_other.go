@@ -2,4 +2,4 @@
 
 package dnsx
 
-func newSystemDNS(string) (SystemDNS, error) { return nil, ErrUnavailable }
+func newSystemDNS(SystemConfig) (SystemDNS, error) { return nil, ErrUnavailable }
