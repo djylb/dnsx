@@ -30,12 +30,12 @@ func TestWireAddressResponses(t *testing.T) {
 	}
 	raw[13] = 'x'
 	ip := netip.MustParseAddr("2001:db8::1")
-	addrs := make([]netip.Addr, 50)
-	for i := range addrs {
-		addrs[i] = ip
+	records := make([]Record, 50)
+	for i := range records {
+		records[i] = Record{Name: q.Name, Type: TypeAAAA, TTL: time.Duration(1<<63 - 1), Data: ip.AsSlice()}
 	}
-	small := ReplyUDP(q, RCodeOK, addrs, 0)
-	full := Reply(q, RCodeOK, addrs, time.Duration(1<<63-1))
+	small := ReplyUDP(q, RCodeOK, records)
+	full := Reply(q, RCodeOK, records)
 	if len(small) > 512 || small[2]&2 == 0 || full[2]&2 != 0 || binary.BigEndian.Uint16(full[6:]) != 50 {
 		t.Fatalf("small=%d full=%d", len(small), len(full))
 	}
@@ -61,11 +61,11 @@ func TestBadQueriesAndEDNS(t *testing.T) {
 	if !ok || code != RCodeOK || x.udpSize != 1232 {
 		t.Fatalf("EDNS: %+v %v %v", x, code, ok)
 	}
-	if r := ReplyUDP(x, RCodeOK, nil, 0); binary.BigEndian.Uint16(r[10:]) != 1 {
+	if r := ReplyUDP(x, RCodeOK, nil); binary.BigEndian.Uint16(r[10:]) != 1 {
 		t.Fatal("reply lost the OPT record")
 	}
 	q[len(q)-5] = 1
-	if x, code, _ := ParseQuery(q); code != RCodeBadVersion || ReplyUDP(x, code, nil, 0)[len(q)-6] != 1 {
+	if x, code, _ := ParseQuery(q); code != RCodeBadVersion || ReplyUDP(x, code, nil)[len(q)-6] != 1 {
 		t.Fatalf("EDNS version mismatch %v", code)
 	}
 	if _, code, _ := ParseQuery(q[:len(q)-1]); code != RCodeFormErr {
@@ -87,8 +87,8 @@ func TestZonesPrecedenceAndRemoval(t *testing.T) {
 	}{
 		{"first", "Example.", RCodeOK}, {"second", "example", RCodeRefused}, {"nested", "sub.example", RCodeNXDomain},
 	} {
-		if err := r.Update(c.id, Zone{Suffix: c.suffix, OnLookup: func(Question) Answer {
-			return Answer{Code: c.code, Addrs: []netip.Addr{ip}, TTL: time.Minute}
+		if err := r.Update(c.id, Zone{Suffix: c.suffix, OnLookup: func(q Question) Answer {
+			return Answer{Code: c.code, Records: []Record{{Name: q.Name, Type: TypeA, TTL: time.Minute, Data: ip.AsSlice()}}}
 		}}); err != nil {
 			t.Fatal(err)
 		}

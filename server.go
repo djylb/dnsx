@@ -174,7 +174,7 @@ func respond(ctx context.Context, q []byte, h Handler, forward SystemForwarder) 
 	if !ok {
 		return nil
 	}
-	return Reply(x, RCodeRefused, nil, 0)
+	return Reply(x, RCodeRefused, nil)
 }
 
 func serveUDP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig, forward SystemForwarder) error {

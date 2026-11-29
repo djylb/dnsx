@@ -1,4 +1,4 @@
-// Package dnsx serves address records and manages a local DNS resolver.
+// Package dnsx serves DNS records and manages a local DNS resolver.
 package dnsx
 
 import (

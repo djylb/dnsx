@@ -65,7 +65,7 @@ func TestNativeSystemDNS(t *testing.T) {
 	var resolver Resolver
 	if err := resolver.Update(tag, Zone{Suffix: suffix, OnLookup: func(q Question) Answer {
 		if q.Name == name {
-			return Answer{Addrs: []netip.Addr{expected}}
+			return Answer{Records: []Record{{Name: q.Name, Type: TypeA, Data: expected.AsSlice()}}}
 		}
 		return Answer{Code: RCodeNXDomain}
 	}}); err != nil {

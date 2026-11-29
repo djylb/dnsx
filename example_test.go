@@ -15,7 +15,10 @@ func ExampleResolver() {
 	var r dnsx.Resolver
 	err := r.Update("office", dnsx.Zone{Suffix: "example.test", OnLookup: func(q dnsx.Question) dnsx.Answer {
 		if q.Name == "build.example.test" {
-			return dnsx.Answer{Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.10")}, TTL: time.Minute}
+			return dnsx.Answer{Records: []dnsx.Record{{
+				Name: q.Name + ".", Type: dnsx.TypeA, TTL: time.Minute,
+				Data: netip.MustParseAddr("192.0.2.10").AsSlice(),
+			}}}
 		}
 		return dnsx.Answer{Code: dnsx.RCodeNXDomain}
 	}})
@@ -23,8 +26,9 @@ func ExampleResolver() {
 		panic(err)
 	}
 	answer, ok := r.Resolve(dnsx.Question{Name: "build.example.test", Type: dnsx.TypeA})
-	fmt.Println(answer.Addrs, ok)
-	// Output: [192.0.2.10] true
+	ip, _ := netip.AddrFromSlice(answer.Records[0].Data)
+	fmt.Println(ip, ok)
+	// Output: 192.0.2.10 true
 }
 
 // This example needs permission to configure system DNS and bind port 53.

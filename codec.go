@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,18 +27,39 @@ const (
 // Type is a DNS record type. Unknown types retain their wire value.
 type Type uint16
 
-// Address record types.
+// Common record types.
 const (
-	TypeA    Type = 1
-	TypeAAAA Type = 28
+	TypeA     Type = 1
+	TypeNS    Type = 2
+	TypeCNAME Type = 5
+	TypeSOA   Type = 6
+	TypePTR   Type = 12
+	TypeMX    Type = 15
+	TypeTXT   Type = 16
+	TypeAAAA  Type = 28
+	TypeSRV   Type = 33
 )
 
 func (t Type) String() string {
 	switch t {
 	case TypeA:
 		return "A"
+	case TypeNS:
+		return "NS"
+	case TypeCNAME:
+		return "CNAME"
+	case TypeSOA:
+		return "SOA"
+	case TypePTR:
+		return "PTR"
+	case TypeMX:
+		return "MX"
+	case TypeTXT:
+		return "TXT"
 	case TypeAAAA:
 		return "AAAA"
+	case TypeSRV:
+		return "SRV"
 	default:
 		return "TYPE" + strconv.Itoa(int(t))
 	}
@@ -122,24 +142,35 @@ func ParseQuery(b []byte) (Query, RCode, bool) {
 		return x, RCodeBadVersion, true
 	}
 	x.Name = strings.ToLower(strings.Join(labels, "."))
+	if !supportedQuestion(x.Type) {
+		return x, RCodeNotImp, true
+	}
 	return x, RCodeOK, true
 }
 
-// Reply builds the response to x: rcode, and for success the addresses
-// of the question's type (an empty answer when none fits). The question
-// is echoed as asked, its case kept (0x20 randomisation).
-func Reply(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration) []byte {
-	return reply(x, rc, addrs, ttl, math.MaxUint16)
+// Reply builds a response echoing the original question. Records have IN
+// class; malformed records and protocol-control records are skipped.
+func Reply(x Query, rc RCode, records []Record) []byte {
+	return reply(x, rc, records, math.MaxUint16)
 }
 
 // ReplyUDP bounds the response to the query's UDP limit and sets TC if needed.
 // The default is 512 bytes. EDNS advertisements are clamped to 512–1232 bytes
 // to reduce IP fragmentation.
-func ReplyUDP(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration) []byte {
-	return reply(x, rc, addrs, ttl, int(max(x.udpSize, 512)))
+func ReplyUDP(x Query, rc RCode, records []Record) []byte {
+	return reply(x, rc, records, int(max(x.udpSize, 512)))
 }
 
-func reply(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration, limit int) []byte {
+func supportedQuestion(t Type) bool {
+	switch t {
+	case 0, 41, 249, 250, 251, 252, 253, 254, 255:
+		return false
+	default:
+		return true
+	}
+}
+
+func reply(x Query, rc RCode, records []Record, limit int) []byte {
 	b := make([]byte, HeaderLen, 512)
 	binary.BigEndian.PutUint16(b, x.ID)
 	flags := uint16(0x8000|0x0080) | uint16(rc&15) // QR, RA
@@ -160,30 +191,33 @@ func reply(x Query, rc RCode, addrs []netip.Addr, ttl time.Duration, limit int) 
 	if rc != RCodeOK {
 		return finishReply(x, b, rc)
 	}
-	secs := uint32(min(max(ttl/time.Second, 0), math.MaxUint32))
 	var n uint16
-	for _, a := range addrs {
-		var rdata []byte
-		switch {
-		case x.Type == TypeA && a.Is4():
-			v := a.As4()
-			rdata = v[:]
-		case x.Type == TypeAAAA && a.Is6() && !a.Is4In6():
-			v := a.As16()
-			rdata = v[:]
-		default:
+	for i := range records {
+		r := &records[i]
+		if !supportedQuestion(r.Type) || len(r.Data) > math.MaxUint16 {
 			continue
 		}
-		if len(b)+12+len(rdata) > limit {
+		var scratch [255]byte
+		owner, ok := appendDomain(scratch[:0], r.Name)
+		if !ok {
+			continue
+		}
+		if _, ok = unpackRData(r.Data, r.Type, 0, len(r.Data), false); !ok {
+			continue
+		}
+		if equalDomain(owner, x.qname) {
+			owner = []byte{0xc0, HeaderLen}
+		}
+		if len(b)+len(owner)+10+len(r.Data) > limit {
 			binary.BigEndian.PutUint16(b[2:], flags|0x0200)
 			break
 		}
-		b = append(b, 0xc0, HeaderLen) // the question's name
-		b = binary.BigEndian.AppendUint16(b, uint16(x.Type))
+		b = append(b, owner...)
+		b = binary.BigEndian.AppendUint16(b, uint16(r.Type))
 		b = binary.BigEndian.AppendUint16(b, uint16(ClassIN))
-		b = binary.BigEndian.AppendUint32(b, secs)
-		b = binary.BigEndian.AppendUint16(b, uint16(len(rdata)))
-		b = append(b, rdata...)
+		b = binary.BigEndian.AppendUint32(b, uint32(min(max(r.TTL/time.Second, 0), math.MaxUint32)))
+		b = binary.BigEndian.AppendUint16(b, uint16(len(r.Data)))
+		b = append(b, r.Data...)
 		n++
 	}
 	binary.BigEndian.PutUint16(b[6:], n)
@@ -294,7 +328,7 @@ func LimitUDP(q, response []byte) []byte {
 	if !ok || len(response) <= int(x.udpSize) {
 		return response
 	}
-	b := ReplyUDP(x, RCode(binary.BigEndian.Uint16(response[2:])&15), nil, 0)
+	b := ReplyUDP(x, RCode(binary.BigEndian.Uint16(response[2:])&15), nil)
 	binary.BigEndian.PutUint16(b[2:], binary.BigEndian.Uint16(b[2:])|0x0200)
 	return b
 }

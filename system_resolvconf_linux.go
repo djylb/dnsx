@@ -119,7 +119,7 @@ func (r *resolvconfDNS) Forward(ctx context.Context, q []byte) ([]byte, bool) {
 		return nil, false
 	}
 	if code != RCodeOK {
-		return Reply(x, code, nil, 0), true
+		return Reply(x, code, nil), true
 	}
 	r.mu.RLock()
 	upstream := r.upstream
@@ -132,7 +132,7 @@ func (r *resolvconfDNS) Forward(ctx context.Context, q []byte) ([]byte, bool) {
 			return b, true
 		}
 	}
-	return Reply(x, RCodeServFail, nil, 0), true
+	return Reply(x, RCodeServFail, nil), true
 }
 
 func (r *resolvconfDNS) exchange(ctx context.Context, server netip.AddrPort, q []byte) ([]byte, error) {

@@ -46,7 +46,10 @@ err := resolver.Update("office", dnsx.Zone{
     Suffix: "example.test",
     OnLookup: func(q dnsx.Question) dnsx.Answer {
         if q.Name == "build.example.test" {
-            return dnsx.Answer{Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}
+            return dnsx.Answer{Records: []dnsx.Record{{
+                Name: q.Name + ".", Type: dnsx.TypeA, TTL: time.Minute,
+                Data: netip.MustParseAddr("192.0.2.10").AsSlice(),
+            }}}
         }
         return dnsx.Answer{Code: dnsx.RCodeNXDomain}
     },

@@ -48,7 +48,7 @@ func TestNativeLinuxBackend(t *testing.T) {
 		}
 		if _, err := Start(ServerConfig{Scope: scope, Addr: lo, UDP: pc, TCP: ln, OnQuery: func(b []byte) ([]byte, bool) {
 			q, code, ok := ParseQuery(b)
-			return Reply(q, code, []netip.Addr{public}, time.Second), ok
+			return Reply(q, code, []Record{{Name: q.Name, Type: TypeA, TTL: time.Second, Data: public.AsSlice()}}), ok
 		}}); err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +88,7 @@ func TestNativeLinuxBackend(t *testing.T) {
 	const suffix = "verify.example.com"
 	if err := zones.Update("test", Zone{Suffix: suffix, OnLookup: func(q Question) Answer {
 		if q.Name == "answer."+suffix {
-			return Answer{Addrs: []netip.Addr{private}}
+			return Answer{Records: []Record{{Name: q.Name, Type: TypeA, Data: private.AsSlice()}}}
 		}
 		return Answer{Code: RCodeNXDomain}
 	}}); err != nil {

@@ -40,7 +40,7 @@ func TestLocalFallbackServesUDPAndTCP(t *testing.T) {
 	result, err := ListenLocal(ListenConfig{
 		Scope: sc, OnQuery: func(b []byte) ([]byte, bool) {
 			q, code, ok := ParseQuery(b)
-			return Reply(q, code, []netip.Addr{ip}, time.Minute), ok
+			return Reply(q, code, []Record{{Name: q.Name, Type: TypeA, TTL: time.Minute, Data: ip.AsSlice()}}), ok
 		},
 		Loopbacks: pool, System: sys, Fallback: ip,
 		OnListen: func(ctx context.Context, _ netip.AddrPort) (net.PacketConn, net.Listener, error) {
@@ -155,7 +155,7 @@ func (s *forwardingSystem) Forward(ctx context.Context, msg []byte) ([]byte, boo
 		case <-s.finish:
 		}
 	}
-	return Reply(q, code, nil, time.Second), true
+	return Reply(q, code, nil), true
 }
 
 func TestListenLocalConcurrentSystemForwarding(t *testing.T) {

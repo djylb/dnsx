@@ -2,11 +2,9 @@ package dnsx
 
 import (
 	"errors"
-	"net/netip"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 )
 
 // Question is a DNS question.
@@ -18,9 +16,8 @@ type Question struct {
 
 // Answer is the result of looking up a name inside a zone.
 type Answer struct {
-	Addrs []netip.Addr
-	TTL   time.Duration
-	Code  RCode
+	Records []Record
+	Code    RCode
 }
 
 // Zone answers names under Suffix. A nil OnLookup returns NXDOMAIN.
@@ -108,6 +105,9 @@ func (r *Resolver) Resolve(q Question) (Answer, bool) {
 	if chosen.Suffix == "" {
 		return Answer{}, false
 	}
+	if !supportedQuestion(q.Type) {
+		return Answer{Code: RCodeNotImp}, true
+	}
 	if chosen.OnLookup == nil {
 		if q.Name == chosen.Suffix {
 			return Answer{}, true
@@ -124,11 +124,11 @@ func (r *Resolver) Handle(b []byte) ([]byte, bool) {
 		return nil, false
 	}
 	if code != RCodeOK {
-		return Reply(q, code, nil, 0), true
+		return Reply(q, code, nil), true
 	}
 	a, ok := r.Resolve(Question{Name: q.Name, ID: q.ID, Type: q.Type})
 	if !ok {
 		return nil, false
 	}
-	return Reply(q, a.Code, a.Addrs, a.TTL), true
+	return Reply(q, a.Code, a.Records), true
 }
