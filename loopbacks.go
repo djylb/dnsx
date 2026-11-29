@@ -1,12 +1,13 @@
 package dnsx
 
 import (
-	"cmp"
 	"crypto/sha256"
+	"encoding"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -20,44 +21,66 @@ const ReleaseHold = 24 * time.Hour
 // ErrPoolExhausted reports that every loopback address is in use or held.
 var ErrPoolExhausted = errors.New("dnsx: loopback pool exhausted")
 
-// LeaseKey identifies a client within a group. The zero key is reserved
-// for the DNS listener.
-type LeaseKey struct {
-	Group string
-	ID    int64
+type loopbackKey interface {
+	comparable
+	encoding.BinaryAppender
 }
 
-// Lease describes an assigned address and when it was released.
-type Lease struct {
+// Lease describes a key's assigned address. Released is zero for active leases.
+type Lease[K loopbackKey] struct {
 	Released time.Time
 	Addr     netip.Addr
-	Key      LeaseKey
+	Key      K
+}
+
+// LoopbackSnapshot holds the leases and the separate resolver reservation.
+// An invalid Resolver address represents an unassigned reservation.
+// Keys must compare equal to themselves and be comparable at run time.
+type LoopbackSnapshot[K loopbackKey] struct {
+	Resolver netip.Addr
+	Leases   []Lease[K]
 }
 
 // LoopbackConfig configures a pool under 127/8. The default is 127.100/16.
 // A host is responsible for making the addresses bindable on its OS.
-type LoopbackConfig struct {
-	Clock    timeshim.Clock
-	Instance string
+type LoopbackConfig[K loopbackKey] struct {
+	Clock timeshim.Clock
+	// OnChange receives a snapshot with leases in address order. It runs
+	// synchronously with the pool locked and must not call pool methods.
+	OnChange func(LoopbackSnapshot[K])
 	Prefix   netip.Prefix
-	Initial  []Lease
+	// Instance selects the starting point for new allocations.
+	Instance string
+	Initial  LoopbackSnapshot[K]
 	Hold     time.Duration
-	// OnChange receives an ordered snapshot during the operation. It must
-	// return before the operation continues and must not reenter the pool.
-	OnChange func([]Lease)
 }
 
-// Loopbacks assigns stable loopback addresses to keys.
-type Loopbacks struct {
-	cfg   LoopbackConfig
-	byKey map[LeaseKey]Lease
-	byIP  map[netip.Addr]LeaseKey
-	busy  map[netip.Addr]struct{}
-	mu    sync.Mutex
+// Loopbacks assigns stable loopback addresses to keys that implement
+// encoding.BinaryAppender. Use NewLoopbacks to construct a pool. A Loopbacks
+// must not be copied after first use.
+type Loopbacks[K loopbackKey] struct {
+	clock    timeshim.Clock
+	onChange func(LoopbackSnapshot[K])
+	instance string
+	byKey    map[leaseKey[K]]Lease[K]
+	byIP     map[netip.Addr]leaseKey[K]
+	busy     map[netip.Addr]struct{}
+	prefix   netip.Prefix
+	hold     time.Duration
+	mu       sync.Mutex
 }
 
-// NewLoopbacks restores a pool from its initial leases.
-func NewLoopbacks(c LoopbackConfig) (*Loopbacks, error) {
+type leaseKey[K loopbackKey] struct {
+	key      K
+	resolver bool
+}
+
+func validLeaseKey[K loopbackKey](k K) bool {
+	return reflect.ValueOf(k).Comparable() && k == k
+}
+
+// NewLoopbacks creates a pool and restores the assignments in c.Initial.
+func NewLoopbacks[K loopbackKey](c LoopbackConfig[K]) (*Loopbacks[K], error) {
 	if !c.Prefix.IsValid() {
 		c.Prefix = netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 100, 0, 0}), 16)
 	}
@@ -78,25 +101,21 @@ func NewLoopbacks(c LoopbackConfig) (*Loopbacks, error) {
 	if c.Clock == nil {
 		c.Clock = timeshim.Real
 	}
-	initial := c.Initial
-	c.Initial = nil
-	l := &Loopbacks{cfg: c, byKey: make(map[LeaseKey]Lease), byIP: make(map[netip.Addr]LeaseKey), busy: make(map[netip.Addr]struct{})}
-	for i, a := range initial {
-		_, duplicateAddr := l.byIP[a.Addr]
-		_, duplicateKey := l.byKey[a.Key]
-		var err error
-		switch {
-		case !l.usable(a.Addr):
-			err = errors.New("address outside usable pool")
-		case duplicateAddr:
-			err = errors.New("duplicate address")
-		case duplicateKey:
-			err = errors.New("duplicate key")
-		default:
-			l.byKey[a.Key], l.byIP[a.Addr] = a, a.Key
+	l := &Loopbacks[K]{
+		clock: c.Clock, onChange: c.OnChange, instance: c.Instance, prefix: c.Prefix, hold: c.Hold,
+		byKey: make(map[leaseKey[K]]Lease[K]), byIP: make(map[netip.Addr]leaseKey[K]),
+		busy: make(map[netip.Addr]struct{}),
+	}
+	if a := c.Initial.Resolver; a.IsValid() {
+		if l.usable(a) {
+			l.record(leaseKey[K]{resolver: true}, Lease[K]{Addr: a})
+		} else {
+			invalid = append(invalid, &FieldError{Field: "Initial.Resolver", Err: errors.New("address outside usable pool")})
 		}
-		if err != nil {
-			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Initial[%d]", i), Err: err})
+	}
+	for i, r := range c.Initial.Leases {
+		if err := l.restore(r); err != nil {
+			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Initial.Leases[%d]", i), Err: err})
 		}
 	}
 	if len(invalid) != 0 {
@@ -105,12 +124,48 @@ func NewLoopbacks(c LoopbackConfig) (*Loopbacks, error) {
 	return l, nil
 }
 
-func (l *Loopbacks) usable(a netip.Addr) bool {
-	return l.cfg.Prefix.Contains(a) && a.Compare(l.cfg.Prefix.Addr().Next()) > 0 && l.cfg.Prefix.Contains(a.Next())
+func (l *Loopbacks[K]) usable(a netip.Addr) bool {
+	return l.prefix.Contains(a) && a.Compare(l.prefix.Addr().Next()) > 0 && l.prefix.Contains(a.Next())
+}
+
+func (l *Loopbacks[K]) restore(r Lease[K]) error {
+	if !validLeaseKey(r.Key) {
+		return errors.New("key must be comparable and equal to itself")
+	}
+	k := leaseKey[K]{key: r.Key}
+	_, duplicateAddr := l.byIP[r.Addr]
+	_, duplicateKey := l.byKey[k]
+	switch {
+	case !l.usable(r.Addr):
+		return errors.New("address outside usable pool")
+	case duplicateAddr:
+		return errors.New("duplicate address")
+	case duplicateKey:
+		return errors.New("duplicate key")
+	}
+	l.record(k, r)
+	return nil
+}
+
+func (l *Loopbacks[K]) record(k leaseKey[K], r Lease[K]) {
+	l.byKey[k], l.byIP[r.Addr] = r, k
 }
 
 // Assign returns a key's stable address or allocates an active lease.
-func (l *Loopbacks) Assign(k LeaseKey) (netip.Addr, error) {
+// Keys must compare equal to themselves and be comparable at run time.
+// AppendBinary must produce a stable encoding and may be called concurrently.
+func (l *Loopbacks[K]) Assign(k K) (netip.Addr, error) {
+	if !validLeaseKey(k) {
+		return netip.Addr{}, &FieldError{Field: "Key", Err: errors.New("must be comparable and equal to itself")}
+	}
+	encoded, err := k.AppendBinary(nil)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("dnsx: encode loopback key: %w", err)
+	}
+	return l.assign(leaseKey[K]{key: k}, encoded)
+}
+
+func (l *Loopbacks[K]) assign(k leaseKey[K], encoded []byte) (netip.Addr, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if r, ok := l.byKey[k]; ok {
@@ -121,19 +176,18 @@ func (l *Loopbacks) Assign(k LeaseKey) (netip.Addr, error) {
 		}
 		return r.Addr, nil
 	}
-	now := l.cfg.Clock.Now()
-	base := binary.BigEndian.Uint32(l.cfg.Prefix.Addr().AsSlice())
-	size := uint32(1) << (32 - l.cfg.Prefix.Bits())
+	now := l.clock.Now()
+	base := binary.BigEndian.Uint32(l.prefix.Addr().AsSlice())
+	size := uint32(1) << (32 - l.prefix.Bits())
 	h := sha256.New()
-	_, _ = h.Write([]byte(l.cfg.Instance))
+	_, _ = h.Write([]byte(l.instance))
 	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(k.Group))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(binary.BigEndian.AppendUint64(nil, uint64(k.ID)))
-	digest := h.Sum(nil)
-	start := uint32(binary.BigEndian.Uint16(digest))
+	_, _ = h.Write(encoded)
+	var digest [sha256.Size]byte
+	sum := h.Sum(digest[:0])
+	start := uint32(binary.BigEndian.Uint16(sum))
 	if size > 1<<16 {
-		start = binary.BigEndian.Uint32(digest)
+		start = binary.BigEndian.Uint32(sum)
 	}
 	for i := uint32(0); i < size; i++ {
 		var raw [4]byte
@@ -147,12 +201,12 @@ func (l *Loopbacks) Assign(k LeaseKey) (netip.Addr, error) {
 		}
 		if old, ok := l.byIP[a]; ok {
 			r := l.byKey[old]
-			if r.Released.IsZero() || now.Sub(r.Released) < l.cfg.Hold {
+			if r.Released.IsZero() || now.Sub(r.Released) < l.hold {
 				continue
 			}
 			delete(l.byKey, old)
 		}
-		l.byKey[k], l.byIP[a] = Lease{Key: k, Addr: a}, k
+		l.record(k, Lease[K]{Key: k.key, Addr: a})
 		l.changed()
 		return a, nil
 	}
@@ -160,10 +214,14 @@ func (l *Loopbacks) Assign(k LeaseKey) (netip.Addr, error) {
 }
 
 // Resolver returns the pool's reserved DNS listener lease.
-func (l *Loopbacks) Resolver() (netip.Addr, error) { return l.Assign(LeaseKey{}) }
+func (l *Loopbacks[K]) Resolver() (netip.Addr, error) {
+	// Preserve the probe position used for the resolver reservation.
+	var encoded [9]byte
+	return l.assign(leaseKey[K]{resolver: true}, encoded[:])
+}
 
 // Busy excludes an address and invalidates any lease using it.
-func (l *Loopbacks) Busy(a netip.Addr) {
+func (l *Loopbacks[K]) Busy(a netip.Addr) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.usable(a) {
@@ -178,7 +236,7 @@ func (l *Loopbacks) Busy(a netip.Addr) {
 }
 
 // ReconsiderBusy clears temporary exclusions.
-func (l *Loopbacks) ReconsiderBusy(addrs []netip.Addr) {
+func (l *Loopbacks[K]) ReconsiderBusy(addrs []netip.Addr) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, a := range addrs {
@@ -186,20 +244,15 @@ func (l *Loopbacks) ReconsiderBusy(addrs []netip.Addr) {
 	}
 }
 
-// Keep releases unlisted IDs in a group.
-func (l *Loopbacks) Keep(group string, ids []int64) {
-	active := make(map[int64]struct{}, len(ids))
-	for _, id := range ids {
-		active[id] = struct{}{}
-	}
+// Keep releases active keyed leases for which keep returns false. A nil
+// function releases all keyed leases. The function runs with the pool locked
+// and must not call pool methods.
+func (l *Loopbacks[K]) Keep(keep func(K) bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now, changed := l.cfg.Clock.Now(), false
+	now, changed := l.clock.Now(), false
 	for k, r := range l.byKey {
-		if k == (LeaseKey{}) || k.Group != group || !r.Released.IsZero() {
-			continue
-		}
-		if _, ok := active[k.ID]; ok {
+		if k.resolver || !r.Released.IsZero() || (keep != nil && keep(k.key)) {
 			continue
 		}
 		r.Released = now
@@ -211,16 +264,20 @@ func (l *Loopbacks) Keep(group string, ids []int64) {
 	}
 }
 
-func (l *Loopbacks) changed() {
-	if l.cfg.OnChange == nil {
+func (l *Loopbacks[K]) changed() {
+	if l.onChange == nil {
 		return
 	}
-	s := make([]Lease, 0, len(l.byKey))
-	for _, r := range l.byKey {
-		s = append(s, r)
+	var snapshot LoopbackSnapshot[K]
+	for k, r := range l.byKey {
+		if k.resolver {
+			snapshot.Resolver = r.Addr
+		} else {
+			snapshot.Leases = append(snapshot.Leases, r)
+		}
 	}
-	slices.SortFunc(s, func(a, b Lease) int {
-		return cmp.Or(cmp.Compare(a.Key.Group, b.Key.Group), cmp.Compare(a.Key.ID, b.Key.ID))
+	slices.SortFunc(snapshot.Leases, func(a, b Lease[K]) int {
+		return a.Addr.Compare(b.Addr)
 	})
-	l.cfg.OnChange(s)
+	l.onChange(snapshot)
 }

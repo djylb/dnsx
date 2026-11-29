@@ -49,7 +49,7 @@ func ExampleListenLocal() {
 		panic(err)
 	}
 
-	pool, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig{Instance: instance})
+	pool, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[netip.Addr]{Instance: instance})
 	if err != nil {
 		panic(err)
 	}
@@ -58,7 +58,7 @@ func ExampleListenLocal() {
 		panic(err)
 	}
 	var sockets net.ListenConfig
-	listener, err := dnsx.ListenLocal(dnsx.ListenConfig{
+	listener, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{
 		Scope: scope, Loopbacks: pool, System: system, OnQuery: zones.Handle,
 		OnListen: func(ctx context.Context, bind netip.AddrPort) (net.PacketConn, net.Listener, error) {
 			udp, err := sockets.ListenPacket(ctx, "udp", bind.String())

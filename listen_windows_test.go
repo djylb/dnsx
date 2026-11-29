@@ -19,7 +19,7 @@ func TestListenLocalRetriesBusyTCPPortOnWindows(t *testing.T) {
 	defer func() { scope.Close(nil); <-scope.Finished() }()
 
 	first := netip.MustParseAddr("127.100.0.2")
-	pool, err := NewLoopbacks(LoopbackConfig{Initial: []Lease{{Addr: first}}})
+	pool, err := NewLoopbacks(LoopbackConfig[netip.Addr]{Initial: LoopbackSnapshot[netip.Addr]{Resolver: first}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestListenLocalRetriesBusyTCPPortOnWindows(t *testing.T) {
 	busy := occupied.Addr().(*net.TCPAddr).AddrPort()
 
 	var attempted []netip.AddrPort
-	result, err := ListenLocal(ListenConfig{
+	result, err := ListenLocal(ListenConfig[netip.Addr]{
 		Scope: scope, OnQuery: func([]byte) ([]byte, bool) { return nil, false },
 		Loopbacks: pool,
 		Port:      busy.Port(),

@@ -94,11 +94,11 @@ func TestNativeLinuxBackend(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	lb, err := NewLoopbacks(LoopbackConfig{Instance: t.Name()})
+	lb, err := NewLoopbacks(LoopbackConfig[netip.Addr]{Instance: t.Name()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := ListenLocal(ListenConfig{Scope: scope, OnQuery: zones.Handle, Loopbacks: lb, System: system, OnListen: listen})
+	result, err := ListenLocal(ListenConfig[netip.Addr]{Scope: scope, OnQuery: zones.Handle, Loopbacks: lb, System: system, OnListen: listen})
 	if err != nil || result.System == nil {
 		t.Fatalf("listen: %v / %v", err, result.SystemError)
 	}

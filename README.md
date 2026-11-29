@@ -8,8 +8,8 @@ callback and a separate handler per connection.
 
 - `Resolver` registers zones by owner and chooses the most specific suffix.
   The first registration wins when two owners register the same suffix.
-- `Loopbacks` allocates sticky IPv4 loopback leases. An optional snapshot
-  callback lets a host persist assignments and the reuse hold.
+- `Loopbacks[K]` allocates stable IPv4 loopback leases for comparable keys that implement
+  `encoding.BinaryAppender`.
 - `Start` serves existing sockets. `ListenLocal` selects a resolver
   address, handles bind conflicts, and can fall back to loopback.
 - `NewSystemDNS` prepares scoped DNS changes on Linux, macOS, and Windows.
@@ -19,9 +19,8 @@ callback and a separate handler per connection.
   System registration requires port 53. Withdraw registration with
   `Close` before shutting down the listener.
 - Linux uses systemd-resolved or NetworkManager with routing-domain
-  support. The resolved backend uses `tunx/routedrv` to manage its
-  instance-tagged dummy link. macOS uses per-domain resolver files, and
-  Windows uses local NRPT rules.
+  support. macOS uses per-domain resolver files, and Windows uses local
+  NRPT rules.
 
 On Linux, set `SystemConfig.AllowResolvconf` to opt in to the exclusive
 resolvconf fallback. It replaces the machine-wide resolver and forwards
@@ -60,3 +59,21 @@ Run the complete example with `go test -run Example`. Use administrator
 permissions for system DNS changes. When binding addresses outside the
 system's default loopback configuration, arrange the corresponding
 interface addresses before listening.
+
+Construct a pool with `NewLoopbacks(dnsx.LoopbackConfig[K]{...})`. Use
+`Assign(key)` to allocate or reactivate a keyed lease and `Keep(predicate)`
+to release leases that the predicate excludes. Pass nil to release all
+keyed leases. Released addresses stay reserved during the configured
+hold. `Resolver()` reserves a separate address for the DNS listener.
+The zero value of a key is available to `Assign` when it has a valid
+binary encoding.
+
+Persist the `LoopbackSnapshot[K]` received by `OnChange` and pass it back
+as `LoopbackConfig[K].Initial` to restore addresses and release times.
+The snapshot contains keyed leases in address order and the resolver
+address in its own field. Use a key type whose equality survives storage and whose
+binary encoding stays stable across runs. The instance and the key's
+binary encoding determine the initial candidate address. Persist the
+snapshot to retain the actual address selected after a collision.
+The `Keep` predicate and `OnChange` run with the pool locked and must not call
+pool methods. Pass the pool to `ListenLocal` in a `ListenConfig[K]`.

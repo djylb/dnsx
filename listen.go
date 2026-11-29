@@ -16,14 +16,14 @@ import (
 var ErrAddressInUse = errors.New("dnsx: address in use")
 
 // ListenConfig configures the address and socket selection for a local resolver.
-type ListenConfig struct {
+type ListenConfig[K loopbackKey] struct {
 	Scope   *lifecycle.Scope
 	Clock   timeshim.Clock
 	OnQuery Handler
 	// OnTCPQuery optionally supplies a handler per TCP connection, as in ServerConfig.
 	OnTCPQuery func(net.Conn) Handler
 	OnListen   func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error)
-	Loopbacks  *Loopbacks
+	Loopbacks  *Loopbacks[K]
 	System     SystemDNS
 	Fallback   netip.Addr
 	Idle       time.Duration
@@ -51,7 +51,7 @@ type Listener struct {
 // adapter before calling ListenLocal. With a SystemForwarder, OnQuery must
 // answer every private query, including negative answers, and decline only
 // queries that may be forwarded to upstream resolvers.
-func ListenLocal(c ListenConfig) (Listener, error) {
+func ListenLocal[K loopbackKey](c ListenConfig[K]) (Listener, error) {
 	var invalid Errors
 	if c.Scope == nil {
 		invalid = append(invalid, required("Scope"))
@@ -153,7 +153,7 @@ func ListenLocal(c ListenConfig) (Listener, error) {
 	return out, failure
 }
 
-func startLocal(ctx context.Context, c ListenConfig, ap netip.AddrPort) (*Server, error) {
+func startLocal[K loopbackKey](ctx context.Context, c ListenConfig[K], ap netip.AddrPort) (*Server, error) {
 	pc, ln, err := c.OnListen(ctx, ap)
 	if err != nil {
 		closeSockets(pc, ln)

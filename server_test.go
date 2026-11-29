@@ -31,13 +31,13 @@ func TestLocalFallbackServesUDPAndTCP(t *testing.T) {
 	sc := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
 	ip := netip.MustParseAddr("127.0.0.1")
-	pool, err := NewLoopbacks(LoopbackConfig{})
+	pool, err := NewLoopbacks(LoopbackConfig[netip.Addr]{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sys := new(unavailableSystem)
 	var udp, tcp string
-	result, err := ListenLocal(ListenConfig{
+	result, err := ListenLocal(ListenConfig[netip.Addr]{
 		Scope: sc, OnQuery: func(b []byte) ([]byte, bool) {
 			q, code, ok := ParseQuery(b)
 			return Reply(q, code, []Record{{Name: q.Name, Type: TypeA, TTL: time.Minute, Data: ip.AsSlice()}}), ok
@@ -163,14 +163,14 @@ func TestListenLocalConcurrentSystemForwarding(t *testing.T) {
 	defer cancel()
 	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { scope.Close(nil); <-scope.Finished() }()
-	pool, err := NewLoopbacks(LoopbackConfig{})
+	pool, err := NewLoopbacks(LoopbackConfig[netip.Addr]{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	loopback := netip.MustParseAddr("127.0.0.1")
 	sys := &forwardingSystem{opened: loopback, started: make(chan struct{}), finish: make(chan struct{})}
 	var listener net.PacketConn
-	cfg := ListenConfig{
+	cfg := ListenConfig[netip.Addr]{
 		Scope: scope, OnQuery: new(Resolver).Handle, Loopbacks: pool, System: sys, MaxInflight: 2,
 		OnListen: func(ctx context.Context, ap netip.AddrPort) (net.PacketConn, net.Listener, error) {
 			if ap != netip.AddrPortFrom(loopback, 53) {
@@ -276,11 +276,11 @@ func TestSystemDNSRequiresPort53(t *testing.T) {
 	}
 	scope := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	t.Cleanup(func() { scope.Close(nil); <-scope.Finished() })
-	lbs, err := NewLoopbacks(LoopbackConfig{})
+	lbs, err := NewLoopbacks(LoopbackConfig[netip.Addr]{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = ListenLocal(ListenConfig{
+	_, err = ListenLocal(ListenConfig[netip.Addr]{
 		Scope: scope, Loopbacks: lbs, System: sys, Port: opts.Port,
 		OnQuery: new(Resolver).Handle,
 		OnListen: func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error) {
@@ -299,11 +299,11 @@ func TestSystemDNSRequiresPort53(t *testing.T) {
 func TestListenLocalReportsBusyAddress(t *testing.T) {
 	scope := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	t.Cleanup(func() { scope.Close(nil); <-scope.Finished() })
-	pool, err := NewLoopbacks(LoopbackConfig{})
+	pool, err := NewLoopbacks(LoopbackConfig[netip.Addr]{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = ListenLocal(ListenConfig{
+	_, err = ListenLocal(ListenConfig[netip.Addr]{
 		Scope: scope, Loopbacks: pool, Fallback: netip.MustParseAddr("127.0.0.1"),
 		OnQuery: new(Resolver).Handle,
 		OnListen: func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error) {
