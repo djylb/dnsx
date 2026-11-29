@@ -76,7 +76,9 @@ type leaseKey[K loopbackKey] struct {
 }
 
 func validLeaseKey[K loopbackKey](k K) bool {
-	return reflect.ValueOf(k).Comparable() && k == k
+	v := reflect.ValueOf(k)
+	// Equal rejects keys holding NaN, which never match themselves in a map.
+	return v.Comparable() && v.Equal(v)
 }
 
 // NewLoopbacks creates a pool and restores the assignments in c.Initial.

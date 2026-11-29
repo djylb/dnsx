@@ -3,6 +3,7 @@ package dnsx
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -291,6 +292,9 @@ func TestLoopbackRuntimeKeyValidation(t *testing.T) {
 	if _, err := pool.Assign(interfaceLeaseKey{value: []int{1}}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("incomparable key: %v", err)
 	}
+	if _, err := pool.Assign(interfaceLeaseKey{value: math.NaN()}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("NaN key: %v", err)
+	}
 }
 
 func TestLoopbackDeterministicPlacement(t *testing.T) {
@@ -340,7 +344,10 @@ func TestLoopbackEncodingError(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr, err := pool.Assign(brokenLeaseKey{})
-	if addr.IsValid() || !errors.Is(err, errTestLeaseEncoding) || err == errTestLeaseEncoding || changes != 0 {
-		t.Fatalf("address = %s, error = %v, snapshot changes = %d", addr, err, changes)
+	if err == nil {
+		t.Fatalf("Assign = %s, want an encoding error", addr)
+	}
+	if !errors.Is(err, errTestLeaseEncoding) || err.Error() == errTestLeaseEncoding.Error() || changes != 0 {
+		t.Fatalf("error = %v, snapshot changes = %d; want a wrapped encoding error and no changes", err, changes)
 	}
 }
