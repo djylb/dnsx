@@ -1,9 +1,9 @@
-github.com/djylb/lifecycle v0.0.0-20261127164659-5bbfbb7a7498 h1:wo+xLYJD1zrZO2UHaQ2EaYA35sf9q90PBZ16F/50gC0=
-github.com/djylb/lifecycle v0.0.0-20261127164659-5bbfbb7a7498/go.mod h1:McCKtAsJJ1tbWGOXTgcSzON8LoELcxVDMTDIJ6CSGlg=
+github.com/djylb/lifecycle v0.0.0-20261129025253-384711f57b41 h1:FcjvCQ3KvIXECqWQxxkzCGBoRiMWshZ/Ij1L7atrj7Y=
+github.com/djylb/lifecycle v0.0.0-20261129025253-384711f57b41/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
-github.com/djylb/tunx v0.0.0-20261129024847-632fa58cde01 h1:LH15IWwCNfN/gXQ2osugEHNf/WFHA4L7Tyfzm2W90Xw=
-github.com/djylb/tunx v0.0.0-20261129024847-632fa58cde01/go.mod h1:hVo7WB0Nbyt4SxoTXFGy9KiVCAR2y8oVXYMKPEG1qmI=
+github.com/djylb/tunx v0.0.0-20261129043124-22488d31b803 h1:uKfiZyYoahW1Ah3Niqxr66ZsTB/LXjcbyzP3OxzEbv0=
+github.com/djylb/tunx v0.0.0-20261129043124-22488d31b803/go.mod h1:RsWz8/jPUF4sdxMuythEbqZngyW6tG83c+zM2rsgoX8=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
 golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
