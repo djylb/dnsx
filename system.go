@@ -84,6 +84,11 @@ type systemDriver interface {
 	Close(context.Context) error
 }
 
+// systemInstallUnchanged marks a driver rejection before any system writes.
+type systemInstallUnchanged struct{ error }
+
+func (e *systemInstallUnchanged) Unwrap() error { return e.error }
+
 // NewSystemDNS creates an adapter for the system resolver.
 func NewSystemDNS(c SystemConfig) (*System, error) {
 	if c.Instance == "" {
@@ -154,6 +159,10 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) error {
 	slices.Sort(want)
 	want = slices.Compact(want)
 	if err := s.driver.Install(ctx, want); err != nil {
+		var unchanged *systemInstallUnchanged
+		if errors.As(err, &unchanged) {
+			return wrapSystemError(err)
+		}
 		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
 		defer cancel()
 		return wrapSystemError(errors.Join(err, s.driver.Install(restore, s.current)))
