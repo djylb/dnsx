@@ -2,4 +2,4 @@
 
 package dnsx
 
-func newSystemDNS(SystemConfig) (systemDriver, error) { return nil, ErrUnavailable }
+func newSystemDNS(SystemConfig) (*System, error) { return nil, ErrUnavailable }

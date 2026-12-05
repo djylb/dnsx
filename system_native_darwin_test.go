@@ -1,18 +1,18 @@
-package dnsx
+package dnsx_test
 
 import (
 	"context"
+	"io/fs"
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func nativeDNSReadback(t *testing.T, ctx context.Context, _, suffix string, addr netip.Addr) {
+func nativeDNSReadback(ctx context.Context, t *testing.T, _, suffix string, addr netip.Addr) {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("/etc/resolver", suffix))
+	data, err := fs.ReadFile(os.DirFS("/etc/resolver"), suffix)
 	if !addr.IsValid() {
 		if !os.IsNotExist(err) {
 			t.Fatalf("rule removal: %s (%v)", data, err)

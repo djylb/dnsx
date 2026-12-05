@@ -1,7 +1,6 @@
 package dnsx
 
 import (
-	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -37,12 +36,12 @@ type Resolver struct {
 // Update replaces id's zone, or removes it if zone.Suffix is empty.
 func (r *Resolver) Update(id string, zone Zone) error {
 	if id == "" {
-		return &FieldError{Field: "ID", Err: errors.New("must be nonempty")}
+		return &FieldError{Field: "ID", Err: errEmpty}
 	}
 	if zone.Suffix != "" {
 		zone.Suffix = normalize(zone.Suffix)
 		if !validName(zone.Suffix) {
-			return &FieldError{Field: "Zone.Suffix", Err: errors.New("invalid DNS suffix")}
+			return &FieldError{Field: "Zone.Suffix", Err: errDNSSuffix}
 		}
 	}
 	r.mu.Lock()

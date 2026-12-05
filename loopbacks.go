@@ -78,21 +78,24 @@ type leaseKey[K loopbackKey] struct {
 func validLeaseKey[K loopbackKey](k K) bool {
 	v := reflect.ValueOf(k)
 	// Equal rejects keys holding NaN, which never match themselves in a map.
-	return v.Comparable() && v.Equal(v)
+	if !v.Comparable() {
+		return false
+	}
+	return reflect.ValueOf(k).Equal(v)
 }
 
 // NewLoopbacks creates a pool and restores the assignments in c.Initial.
 func NewLoopbacks[K loopbackKey](c LoopbackConfig[K]) (*Loopbacks[K], error) {
 	if !c.Prefix.IsValid() {
-		c.Prefix = netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 100, 0, 0}), 16)
+		c.Prefix = netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 100, 0, 0}), defaultLoopbackPrefixBits)
 	}
 	c.Prefix = c.Prefix.Masked()
 	var invalid Errors
-	if !c.Prefix.Addr().Is4() || !c.Prefix.Addr().IsLoopback() || c.Prefix.Bits() < 8 || c.Prefix.Bits() > 30 {
-		invalid = append(invalid, &FieldError{Field: "Prefix", Err: errors.New("must be an IPv4 loopback prefix with usable addresses")})
+	if !validLoopbackPrefix(c.Prefix) {
+		invalid = append(invalid, &FieldError{Field: "Prefix", Err: errLoopbackPrefix})
 	}
 	if c.Hold < 0 {
-		invalid = append(invalid, &FieldError{Field: "Hold", Err: errors.New("must be nonnegative")})
+		invalid = append(invalid, &FieldError{Field: "Hold", Err: errNegative})
 	}
 	if len(invalid) != 0 {
 		return nil, invalid
@@ -108,22 +111,37 @@ func NewLoopbacks[K loopbackKey](c LoopbackConfig[K]) (*Loopbacks[K], error) {
 		byKey: make(map[leaseKey[K]]Lease[K]), byIP: make(map[netip.Addr]leaseKey[K]),
 		busy: make(map[netip.Addr]struct{}),
 	}
-	if a := c.Initial.Resolver; a.IsValid() {
-		if l.usable(a) {
-			l.record(leaseKey[K]{resolver: true}, Lease[K]{Addr: a})
-		} else {
-			invalid = append(invalid, &FieldError{Field: "Initial.Resolver", Err: errors.New("address outside usable pool")})
-		}
-	}
-	for i, r := range c.Initial.Leases {
-		if err := l.restore(r); err != nil {
-			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Initial.Leases[%d]", i), Err: err})
-		}
-	}
+	invalid = l.restoreSnapshot(c.Initial)
 	if len(invalid) != 0 {
 		return nil, invalid
 	}
 	return l, nil
+}
+
+func validLoopbackPrefix(p netip.Prefix) bool {
+	return p.Addr().Is4() && p.Addr().IsLoopback() && p.Bits() >= 8 && p.Bits() <= 30
+}
+
+const (
+	defaultLoopbackPrefixBits = 16
+	ipv4Bits                  = 32
+)
+
+func (l *Loopbacks[K]) restoreSnapshot(snapshot LoopbackSnapshot[K]) Errors {
+	var invalid Errors
+	if a := snapshot.Resolver; a.IsValid() {
+		if l.usable(a) {
+			l.record(leaseKey[K]{resolver: true}, Lease[K]{Addr: a})
+		} else {
+			invalid = append(invalid, &FieldError{Field: "Initial.Resolver", Err: errOutsidePool})
+		}
+	}
+	for i, r := range snapshot.Leases {
+		if err := l.restore(r); err != nil {
+			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Initial.Leases[%d]", i), Err: err})
+		}
+	}
+	return invalid
 }
 
 func (l *Loopbacks[K]) usable(a netip.Addr) bool {
@@ -132,18 +150,18 @@ func (l *Loopbacks[K]) usable(a netip.Addr) bool {
 
 func (l *Loopbacks[K]) restore(r Lease[K]) error {
 	if !validLeaseKey(r.Key) {
-		return errors.New("key must be comparable and equal to itself")
+		return errInvalidLeaseKey
 	}
 	k := leaseKey[K]{key: r.Key}
 	_, duplicateAddr := l.byIP[r.Addr]
 	_, duplicateKey := l.byKey[k]
 	switch {
 	case !l.usable(r.Addr):
-		return errors.New("address outside usable pool")
+		return errOutsidePool
 	case duplicateAddr:
-		return errors.New("duplicate address")
+		return errDuplicateAddress
 	case duplicateKey:
-		return errors.New("duplicate key")
+		return errDuplicateKey
 	}
 	l.record(k, r)
 	return nil
@@ -158,7 +176,7 @@ func (l *Loopbacks[K]) record(k leaseKey[K], r Lease[K]) {
 // AppendBinary must produce a stable encoding and may be called concurrently.
 func (l *Loopbacks[K]) Assign(k K) (netip.Addr, error) {
 	if !validLeaseKey(k) {
-		return netip.Addr{}, &FieldError{Field: "Key", Err: errors.New("must be comparable and equal to itself")}
+		return netip.Addr{}, &FieldError{Field: "Key", Err: errInvalidKey}
 	}
 	encoded, err := k.AppendBinary(nil)
 	if err != nil {
@@ -180,7 +198,7 @@ func (l *Loopbacks[K]) assign(k leaseKey[K], encoded []byte) (netip.Addr, error)
 	}
 	now := l.clock.Now()
 	base := binary.BigEndian.Uint32(l.prefix.Addr().AsSlice())
-	size := uint32(1) << (32 - l.prefix.Bits())
+	size := uint32(1) << (ipv4Bits - l.prefix.Bits())
 	h := sha256.New()
 	_, _ = h.Write([]byte(l.instance))
 	_, _ = h.Write([]byte{0})
@@ -191,7 +209,7 @@ func (l *Loopbacks[K]) assign(k leaseKey[K], encoded []byte) (netip.Addr, error)
 	if size > 1<<16 {
 		start = binary.BigEndian.Uint32(sum)
 	}
-	for i := uint32(0); i < size; i++ {
+	for i := range size {
 		var raw [4]byte
 		binary.BigEndian.PutUint32(raw[:], base+((start+i)&(size-1)))
 		a := netip.AddrFrom4(raw)

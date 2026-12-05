@@ -4,6 +4,7 @@ package dnsx
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -19,39 +20,23 @@ import (
 )
 
 type linuxDNS struct {
-	name   string
-	addr   netip.Addr
 	remove func() error
+	addr   netip.Addr
+	name   string
 }
 
-func newSystemDNS(c SystemConfig) (systemDriver, error) {
+func newSystemDNS(c SystemConfig) (*System, error) {
 	var available []systemDriver
 	why := resolvedHere("/proc")
-	if why == "" && routedrv.CanManageLinks() && usesResolved() {
-		if _, err := exec.LookPath("resolvectl"); err == nil {
-			available = append(available, newLinux(c.Instance))
-		}
+	if resolvedAvailable(why) {
+		available = append(available, newLinux(c.Instance))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-	defer cancel()
-	if inNamespace("/proc", "NetworkManager") == "" {
-		if mode, err := command(ctx, nil, "busctl", "get-property", "org.freedesktop.NetworkManager",
-			"/org/freedesktop/NetworkManager/DnsManager", "org.freedesktop.NetworkManager.DnsManager", "Mode"); err == nil {
-			switch strings.TrimSpace(string(mode)) {
-			case `s "dnsmasq"`, `s "systemd-resolved"`:
-				if _, err := exec.LookPath("nmcli"); err == nil {
-					available = append(available, newNetworkManager(c.Instance))
-				}
-			}
-		}
+	if networkManagerAvailable(context.Background()) {
+		available = append(available, newNetworkManager(c.Instance))
 	}
 	if c.AllowResolvconf {
-		path, err := exec.LookPath("resolvconf")
-		if err == nil {
-			implementation, linkErr := filepath.EvalSymlinks(path)
-			if linkErr == nil && filepath.Base(implementation) != "resolvectl" && ownsResolvConf("/etc/resolv.conf") {
-				available = append(available, newResolvconf(c, path))
-			}
+		if path := resolvconfBackend(); path != "" {
+			available = append(available, newResolvconf(c, path))
 		}
 	}
 	switch len(available) {
@@ -61,10 +46,48 @@ func newSystemDNS(c SystemConfig) (systemDriver, error) {
 		}
 		return nil, fmt.Errorf("%w: no active supported Linux resolver backend", ErrUnavailable)
 	case 1:
-		return available[0], nil
+		return &System{driver: available[0]}, nil
 	default:
-		return &linuxFallback{available: available}, nil
+		return &System{driver: &linuxFallback{available: available}}, nil
 	}
+}
+
+func resolvedAvailable(why string) bool {
+	if why != "" || !routedrv.CanManageLinks() || !usesResolved() {
+		return false
+	}
+	_, err := exec.LookPath("resolvectl")
+	return err == nil
+}
+
+func networkManagerAvailable(ctx context.Context) bool {
+	if inNamespace("/proc", "NetworkManager") != "" {
+		return false
+	}
+	mode, err := command(ctx, nil, "busctl", "get-property", "org.freedesktop.NetworkManager",
+		"/org/freedesktop/NetworkManager/DnsManager", "org.freedesktop.NetworkManager.DnsManager", "Mode")
+	if err != nil {
+		return false
+	}
+	switch strings.TrimSpace(string(mode)) {
+	case `s "dnsmasq"`, `s "systemd-resolved"`:
+		_, err = exec.LookPath("nmcli")
+		return err == nil
+	default:
+		return false
+	}
+}
+
+func resolvconfBackend() string {
+	path, err := exec.LookPath("resolvconf")
+	if err != nil {
+		return ""
+	}
+	implementation, err := filepath.EvalSymlinks(path)
+	if err != nil || filepath.Base(implementation) == "resolvectl" || !ownsResolvConf() {
+		return ""
+	}
+	return path
 }
 
 func usesResolved() bool {
@@ -83,7 +106,7 @@ type linuxFallback struct {
 }
 
 func (f *linuxFallback) Sweep(ctx context.Context) error {
-	var errs []error
+	errs := make([]error, 0, len(f.available))
 	for _, d := range f.available {
 		errs = append(errs, d.Sweep(ctx))
 	}
@@ -119,7 +142,10 @@ func (f *linuxFallback) Install(ctx context.Context, suffixes []string) error {
 	if active == nil {
 		return ErrClosed
 	}
-	return active.Install(ctx, suffixes)
+	if err := active.Install(ctx, suffixes); err != nil {
+		return fmt.Errorf("install Linux resolver rules: %w", err)
+	}
+	return nil
 }
 
 func (f *linuxFallback) Close(ctx context.Context) error {
@@ -130,7 +156,7 @@ func (f *linuxFallback) Close(ctx context.Context) error {
 		return nil
 	}
 	if err := active.Close(ctx); err != nil {
-		return err
+		return fmt.Errorf("close Linux resolver backend: %w", err)
 	}
 	f.mu.Lock()
 	f.active = nil
@@ -149,7 +175,8 @@ func (f *linuxFallback) Forward(ctx context.Context, q []byte) ([]byte, bool) {
 }
 
 func newLinux(instance string) *linuxDNS {
-	tag, h := instanceTag(instance)
+	digest := sha256.Sum256([]byte(instance))
+	tag, h := tagFromDigest(digest), digest[5]
 	return &linuxDNS{name: "dx" + tag, addr: netip.AddrFrom4([4]byte{169, 254, 53, 1 + h%254})}
 }
 
@@ -170,10 +197,19 @@ func inNamespace(proc, process string) string {
 	if process == resolvedComm {
 		name = "systemd-resolved"
 	}
-	self, err := os.Readlink(proc + "/self/ns/net")
+	self, err := os.Readlink(filepath.Join(proc, "self/ns/net"))
 	if err != nil {
 		return "network namespace unknown: " + err.Error()
 	}
+	root, err := os.OpenRoot(proc)
+	if err != nil {
+		return name + " not found: " + err.Error()
+	}
+	defer func() { _ = root.Close() }()
+	return processNamespace(root, proc, process, name, self)
+}
+
+func processNamespace(root *os.Root, proc, process, name, self string) string {
 	ents, err := os.ReadDir(proc)
 	if err != nil {
 		return name + " not found: " + err.Error()
@@ -183,7 +219,7 @@ func inNamespace(proc, process string) string {
 		if n := e.Name(); n[0] < '0' || n[0] > '9' {
 			continue
 		}
-		comm, err := os.ReadFile(proc + "/" + e.Name() + "/comm")
+		comm, err := root.ReadFile(filepath.Join(e.Name(), "comm"))
 		if err != nil || strings.TrimSpace(string(comm)) != process {
 			continue
 		}
@@ -204,12 +240,15 @@ func inNamespace(proc, process string) string {
 
 // Sweep deletes the link a previous run of this instance left.
 func (l *linuxDNS) Sweep(context.Context) error {
-	return routedrv.RemoveDummy(l.name)
+	if err := routedrv.RemoveDummy(l.name); err != nil {
+		return fmt.Errorf("remove dummy link %s: %w", l.name, err)
+	}
+	return nil
 }
 
 // Open creates the link with the resolver address.
 func (l *linuxDNS) Open(context.Context, netip.Addr) (netip.Addr, error) {
-	remove, err := routedrv.OpenDummy(l.name, netip.PrefixFrom(l.addr, 32))
+	remove, err := routedrv.OpenDummy(l.name, netip.PrefixFrom(l.addr, ipv4Bits))
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("dummy link %s: %w", l.name, err)
 	}

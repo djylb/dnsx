@@ -1,6 +1,6 @@
 //go:build darwin || windows
 
-package dnsx
+package dnsx_test
 
 import (
 	"context"
@@ -12,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/dnsx"
 	"github.com/djylb/lifecycle"
 )
 
 func TestNativeSystemDNS(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("DNSX_PRIVILEGED_CI") != "1" {
 		t.Skip("requires an elevated test host")
 	}
@@ -28,10 +30,10 @@ func TestNativeSystemDNS(t *testing.T) {
 	tag := "dnsx-" + hex.EncodeToString(nonce[:])
 	suffix := tag + ".example.com"
 	name := "answer." + suffix
-	cfg := SystemConfig{Instance: tag}
-	system, err := NewSystemDNS(cfg)
-	if err != nil {
-		t.Fatal(err)
+	cfg := dnsx.SystemConfig{Instance: tag}
+	system, createErr := dnsx.NewSystemDNS(cfg)
+	if createErr != nil {
+		t.Fatal(createErr)
 	}
 	if err := system.Sweep(ctx); err != nil {
 		t.Fatal(err)
@@ -47,6 +49,24 @@ func TestNativeSystemDNS(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	startNativeResolver(ctx, t, tag, suffix, name, addr)
+	checkNativeSystemRegistration(ctx, t, system, tag, suffix, addr)
+}
+
+func checkNativeSystemRegistration(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix string, addr netip.Addr) {
+	t.Helper()
+	if err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
+		t.Fatal(err)
+	}
+	nativeDNSReadback(ctx, t, tag, suffix, addr)
+	if err := system.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	nativeDNSReadback(ctx, t, tag, suffix, netip.Addr{})
+}
+
+func startNativeResolver(ctx context.Context, t *testing.T, tag, suffix, name string, addr netip.Addr) {
+	t.Helper()
 	ap := netip.AddrPortFrom(addr, 53).String()
 	var lc net.ListenConfig
 	pc, err := lc.ListenPacket(ctx, "udp", ap)
@@ -62,27 +82,19 @@ func TestNativeSystemDNS(t *testing.T) {
 	owner := lifecycle.New(ctx, lifecycle.CancelOnError())
 	t.Cleanup(func() { owner.Close(nil); <-owner.Finished() })
 	expected := netip.MustParseAddr("192.0.2.123")
-	var resolver Resolver
-	if err := resolver.Update(tag, Zone{Suffix: suffix, OnLookup: func(q Question) Answer {
+	var resolver dnsx.Resolver
+	if updateErr := resolver.Update(tag, dnsx.Zone{Suffix: suffix, OnLookup: func(q dnsx.Question) dnsx.Answer {
 		if q.Name == name {
-			if q.Type != TypeA {
-				return Answer{}
+			if q.Type != dnsx.TypeA {
+				return dnsx.Answer{}
 			}
-			return Answer{Records: []Record{{Name: q.Name, Type: TypeA, Data: expected.AsSlice()}}}
+			return dnsx.Answer{Records: []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, Data: expected.AsSlice()}}}
 		}
-		return Answer{Code: RCodeNXDomain}
-	}}); err != nil {
+		return dnsx.Answer{Code: dnsx.RCodeNXDomain}
+	}}); updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if _, err := dnsx.Start(dnsx.ServerConfig{Scope: owner, Addr: addr, UDP: pc, TCP: ln, OnQuery: resolver.Handle}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Start(ServerConfig{Scope: owner, Addr: addr, UDP: pc, TCP: ln, OnQuery: resolver.Handle}); err != nil {
-		t.Fatal(err)
-	}
-	if err := system.Install(ctx, InstallOptions{Suffixes: []string{suffix}}); err != nil {
-		t.Fatal(err)
-	}
-	nativeDNSReadback(t, ctx, tag, suffix, addr)
-	if err := system.Close(ctx); err != nil {
-		t.Fatal(err)
-	}
-	nativeDNSReadback(t, ctx, tag, suffix, netip.Addr{})
 }

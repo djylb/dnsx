@@ -52,40 +52,10 @@ type Listener struct {
 // answer every private query, including negative answers, and decline only
 // queries that may be forwarded to upstream resolvers.
 func ListenLocal[K loopbackKey](c ListenConfig[K]) (Listener, error) {
-	var invalid Errors
-	if c.Scope == nil {
-		invalid = append(invalid, required("Scope"))
-	}
-	if c.OnQuery == nil {
-		invalid = append(invalid, required("OnQuery"))
-	}
-	if c.OnListen == nil {
-		invalid = append(invalid, required("OnListen"))
-	}
-	if c.Loopbacks == nil {
-		invalid = append(invalid, required("Loopbacks"))
-	}
-	if c.Attempts < 0 {
-		invalid = append(invalid, &FieldError{Field: "Attempts", Err: errors.New("must be nonnegative")})
-	}
-	if c.Fallback.IsValid() && !c.Fallback.IsLoopback() {
-		invalid = append(invalid, &FieldError{Field: "Fallback", Err: errors.New("must be loopback")})
-	}
-	invalid = append(invalid, serverLimits(c.Idle, c.MaxInflight)...)
-	if c.System != nil {
-		if e := systemPortError(c.Port); e != nil {
-			invalid = append(invalid, e)
-		}
-	}
-	if len(invalid) != 0 {
+	if invalid := validateListen(c); len(invalid) != 0 {
 		return Listener{}, invalid
 	}
-	if c.Attempts == 0 {
-		c.Attempts = 8
-	}
-	if c.Port == 0 {
-		c.Port = 53
-	}
+	c = withListenDefaults(c)
 	var out Listener
 	var busy []netip.Addr
 	var failure error
@@ -103,44 +73,10 @@ func ListenLocal[K loopbackKey](c ListenConfig[K]) (Listener, error) {
 				return out, errors.Join(failure, err)
 			}
 		}
-		addr := lo
-		if c.System != nil {
-			a, err := c.System.Open(ctx, lo)
-			if err != nil {
-				cleanupErr := closeSystem(ctx, c.System)
-				out.SystemError = errors.Join(err, cleanupErr)
-				if cleanupErr != nil {
-					return out, out.SystemError
-				}
-				c.System = nil
-			} else {
-				addr = a
-			}
-		}
-		ap := netip.AddrPortFrom(addr, c.Port)
-		server, err := startLocal(ctx, c, ap)
-		if err == nil {
-			out.Server, out.System, out.Addr = server, c.System, ap
-			return out, nil
-		}
-		cleanupErr := closeSystem(ctx, c.System)
-		failure = errors.Join(err, cleanupErr)
-		if cleanupErr != nil {
+		var done bool
+		done, failure = bindLocal(ctx, &c, lo, &out)
+		if done {
 			return out, failure
-		}
-		if addr != lo {
-			if !c.FallbackOnBindError {
-				return out, failure
-			}
-			out.SystemError = failure
-			c.System = nil
-			ap = netip.AddrPortFrom(lo, c.Port)
-			server, err = startLocal(ctx, c, ap)
-			if err == nil {
-				out.Server, out.Addr = server, ap
-				return out, nil
-			}
-			failure = err
 		}
 		if c.Fallback.IsValid() || !errors.Is(failure, ErrAddressInUse) && !isAddressInUse(failure) {
 			return out, failure
@@ -151,6 +87,88 @@ func ListenLocal[K loopbackKey](c ListenConfig[K]) (Listener, error) {
 	// Reserve the next candidate before making busy addresses eligible again.
 	_, _ = c.Loopbacks.Resolver()
 	return out, failure
+}
+
+func withListenDefaults[K loopbackKey](c ListenConfig[K]) ListenConfig[K] {
+	if c.Attempts == 0 {
+		c.Attempts = 8
+	}
+	if c.Port == 0 {
+		c.Port = dnsPort
+	}
+	return c
+}
+
+func validateListen[K loopbackKey](c ListenConfig[K]) Errors {
+	var invalid Errors
+	if c.Scope == nil {
+		invalid = append(invalid, required("Scope"))
+	}
+	if c.OnQuery == nil {
+		invalid = append(invalid, required("OnQuery"))
+	}
+	if c.OnListen == nil {
+		invalid = append(invalid, required("OnListen"))
+	}
+	if c.Loopbacks == nil {
+		invalid = append(invalid, required("Loopbacks"))
+	}
+	if c.Attempts < 0 {
+		invalid = append(invalid, &FieldError{Field: "Attempts", Err: errNegative})
+	}
+	if c.Fallback.IsValid() && !c.Fallback.IsLoopback() {
+		invalid = append(invalid, &FieldError{Field: "Fallback", Err: errLoopback})
+	}
+	invalid = append(invalid, serverLimits(c.Idle, c.MaxInflight)...)
+	if c.System != nil {
+		if e := systemPortError(c.Port); e != nil {
+			invalid = append(invalid, e)
+		}
+	}
+	return invalid
+}
+
+func bindLocal[K loopbackKey](ctx context.Context, c *ListenConfig[K], lo netip.Addr, out *Listener) (bool, error) {
+	addr := lo
+	if c.System != nil {
+		a, err := c.System.Open(ctx, lo)
+		if err != nil {
+			cleanupErr := closeSystem(ctx, c.System)
+			out.SystemError = errors.Join(err, cleanupErr)
+			if cleanupErr != nil {
+				return true, out.SystemError
+			}
+			c.System = nil
+		} else {
+			addr = a
+		}
+	}
+	ap := netip.AddrPortFrom(addr, c.Port)
+	server, err := startLocal(ctx, *c, ap)
+	if err == nil {
+		out.Server, out.System, out.Addr = server, c.System, ap
+		return true, nil
+	}
+	cleanupErr := closeSystem(ctx, c.System)
+	failure := errors.Join(err, cleanupErr)
+	if cleanupErr != nil {
+		return true, failure
+	}
+	if addr != lo {
+		if !c.FallbackOnBindError {
+			return true, failure
+		}
+		out.SystemError = failure
+		c.System = nil
+		ap = netip.AddrPortFrom(lo, c.Port)
+		server, err = startLocal(ctx, *c, ap)
+		if err == nil {
+			out.Server, out.Addr = server, ap
+			return true, nil
+		}
+		failure = err
+	}
+	return false, failure
 }
 
 func startLocal[K loopbackKey](ctx context.Context, c ListenConfig[K], ap netip.AddrPort) (*Server, error) {
@@ -166,11 +184,16 @@ func startLocal[K loopbackKey](ctx context.Context, c ListenConfig[K], ap netip.
 	}, forward)
 }
 
-func closeSystem(ctx context.Context, system interface{ Close(context.Context) error }) error {
+func closeSystem(ctx context.Context, system interface {
+	Close(ctx context.Context) error
+}) error {
 	if system == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
 	defer cancel()
-	return system.Close(ctx)
+	if err := system.Close(ctx); err != nil {
+		return fmt.Errorf("close system DNS: %w", err)
+	}
+	return nil
 }

@@ -13,21 +13,24 @@ import (
 
 const nrptPolicy = `SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig`
 
-var errPolicyOverride = errors.New("NRPT rules from group policy override local rules")
+var (
+	errPolicyOverride = errors.New("NRPT rules from group policy override local rules")
+	errNRPTNamespace  = errors.New("invalid NRPT namespace")
+)
 
 type windowsDNS struct {
-	tag       string
-	lo        netip.Addr
 	hasPolicy func() bool
-	run       func(context.Context, string) ([]byte, error)
+	run       func(context.Context, nrptUpdate) ([]byte, error)
+	lo        netip.Addr
+	tag       string
 }
 
-func newSystemDNS(c SystemConfig) (systemDriver, error) {
+func newSystemDNS(c SystemConfig) (*System, error) {
 	if _, err := exec.LookPath("powershell.exe"); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	tag, _ := instanceTag(c.Instance)
-	return &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT}, nil
+	tag := instanceTag(c.Instance)
+	return &System{driver: &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT}}, nil
 }
 
 func (w *windowsDNS) Sweep(ctx context.Context) error { return w.Install(ctx, nil) }
@@ -39,28 +42,23 @@ func (w *windowsDNS) Open(_ context.Context, lo netip.Addr) (netip.Addr, error) 
 
 func (w *windowsDNS) Install(ctx context.Context, suffixes []string) error {
 	if len(suffixes) > 0 && w.hasPolicy() {
-		return &systemInstallUnchanged{errPolicyOverride}
+		return &systemInstallUnchangedError{errPolicyOverride}
 	}
-	var script strings.Builder
-	fmt.Fprintf(&script, `$ErrorActionPreference='Stop'; $owned=@(Get-DnsClientNrptRule | Where-Object Comment -eq 'dnsx:%s'); `, w.tag)
+	update := nrptUpdate{tag: w.tag}
 	if len(suffixes) > 0 {
 		names := make([]string, 0, len(suffixes))
-		for _, s := range suffixes {
-			if !validName(s) {
-				return errors.New("invalid NRPT namespace")
+		for _, suffix := range suffixes {
+			if !validName(suffix) {
+				return errNRPTNamespace
 			}
-			names = append(names, "'."+s+"'")
+			names = append(names, "."+suffix)
 		}
-		// Reuse an existing match on rollback. Publish a new rule before
-		// retiring obsolete rules, so a failed add leaves them in place.
-		fmt.Fprintf(&script, `$names=@(%s); $server='%s'; $ns=($names | Sort-Object) -join ','; `, strings.Join(names, ","), w.lo)
-		script.WriteString(`$match=$owned | Where-Object { (($_.Namespace | Sort-Object) -join ',') -eq $ns -and ($_.NameServers -join ',') -eq $server } | Select-Object -First 1; `)
-		fmt.Fprintf(&script, `if ($null -eq $match) { Add-DnsClientNrptRule -Namespace $names -NameServers $server -Comment 'dnsx:%s' } else { $owned=@($owned | Where-Object Name -ne $match.Name) }; `, w.tag)
+		update.names = strings.Join(names, ",")
+		update.server = w.lo.String()
 	}
-	script.WriteString(`foreach($rule in $owned) { Remove-DnsClientNrptRule -Name $rule.Name -Force }; if ($owned.Count -gt 0) { Clear-DnsClientCache }`)
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	out, err := w.run(ctx, script.String())
+	out, err := w.run(ctx, update)
 	if err != nil {
 		return fmt.Errorf("NRPT update: %s: %w", strings.TrimSpace(string(out)), err)
 	}
@@ -69,8 +67,48 @@ func (w *windowsDNS) Install(ctx context.Context, suffixes []string) error {
 
 func (w *windowsDNS) Close(ctx context.Context) error { return w.Sweep(ctx) }
 
-func runNRPT(ctx context.Context, script string) ([]byte, error) {
-	return exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+type nrptUpdate struct {
+	tag, names, server string
+}
+
+func (u nrptUpdate) environ() []string {
+	return []string{
+		"DNSX_NRPT_TAG=" + u.tag,
+		"DNSX_NRPT_NAMES=" + u.names,
+		"DNSX_NRPT_SERVER=" + u.server,
+	}
+}
+
+// Reuse an existing match on rollback. Publish a new rule before retiring
+// obsolete rules, so a failed add leaves them in place. Pass values separately
+// from the script so PowerShell never interprets them as code.
+const updateNRPTScript = `
+$ErrorActionPreference='Stop'
+$comment='dnsx:'+$env:DNSX_NRPT_TAG
+$owned=@(Get-DnsClientNrptRule | Where-Object Comment -eq $comment)
+if ($env:DNSX_NRPT_NAMES) {
+    $names=$env:DNSX_NRPT_NAMES.Split(',')
+    $server=$env:DNSX_NRPT_SERVER
+    $ns=($names | Sort-Object) -join ','
+    $match=$owned | Where-Object { (($_.Namespace | Sort-Object) -join ',') -eq $ns -and ($_.NameServers -join ',') -eq $server } | Select-Object -First 1
+    if ($null -eq $match) {
+        Add-DnsClientNrptRule -Namespace $names -NameServers $server -Comment $comment
+    } else {
+        $owned=@($owned | Where-Object Name -ne $match.Name)
+    }
+}
+foreach ($rule in $owned) { Remove-DnsClientNrptRule -Name $rule.Name -Force }
+if ($owned.Count -gt 0) { Clear-DnsClientCache }
+`
+
+func runNRPT(ctx context.Context, update nrptUpdate) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", updateNRPTScript)
+	cmd.Env = append(cmd.Environ(), update.environ()...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return out, fmt.Errorf("run PowerShell: %w", err)
+	}
+	return out, nil
 }
 
 func policyRules() bool {

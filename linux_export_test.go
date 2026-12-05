@@ -1,0 +1,40 @@
+//go:build linux
+
+package dnsx
+
+import (
+	"fmt"
+	"net/netip"
+)
+
+const ResolvedComm = resolvedComm
+
+func ResolvedHere(proc string) string { return resolvedHere(proc) }
+
+func ReadNameservers() ([]netip.Addr, error) { return readNameservers() }
+
+type LinuxTestDriver struct{ *linuxDNS }
+
+func NewLinuxTestDriver(instance string) LinuxTestDriver {
+	return LinuxTestDriver{newLinux(instance)}
+}
+
+func (l LinuxTestDriver) Name() string { return l.name }
+
+func LinuxLinkInfo(instance string) (string, netip.Addr, bool) {
+	l := newLinux(instance)
+	return l.name, l.addr, l.remove != nil
+}
+
+func LinuxBackendName(system *System) string {
+	switch system.driver.(type) {
+	case *linuxDNS:
+		return "resolved"
+	case *networkManagerDNS:
+		return "nm"
+	case *resolvconfDNS:
+		return "resolvconf"
+	default:
+		return fmt.Sprintf("%T", system.driver)
+	}
+}

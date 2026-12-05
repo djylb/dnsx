@@ -13,7 +13,10 @@ import (
 	"time"
 )
 
-const commandTimeout = 10 * time.Second
+const (
+	commandTimeout = 10 * time.Second
+	dnsPort        = 53
+)
 
 // ErrUnavailable reports a missing platform DNS facility.
 var ErrUnavailable = errors.New("dnsx: system DNS unavailable")
@@ -26,17 +29,17 @@ var ErrOpen = errors.New("dnsx: system DNS already open")
 // from Sweep through Close. Use a bounded context for each operation.
 type SystemDNS interface {
 	// Sweep removes this instance's stale registrations. Call it before Open.
-	Sweep(context.Context) error
+	Sweep(ctx context.Context) error
 	// Open prepares the adapter and returns the address the caller must bind on
 	// port 53. The returned address may differ from the supplied loopback.
-	Open(context.Context, netip.Addr) (netip.Addr, error)
+	Open(ctx context.Context, addr netip.Addr) (netip.Addr, error)
 	// Install replaces the entire suffix list after the listener is serving.
 	// An empty list withdraws the registration. On failure an adapter should
 	// restore the previous registration and report any restoration error.
-	Install(context.Context, InstallOptions) error
+	Install(ctx context.Context, opts InstallOptions) error
 	// Close withdraws registrations and releases adapter resources. It is
 	// idempotent and may be retried after an error, including after failed Open.
-	Close(context.Context) error
+	Close(ctx context.Context) error
 }
 
 // InstallOptions describes the listener and suffixes to register.
@@ -53,7 +56,7 @@ type InstallOptions struct {
 // as a DNS SERVFAIL response. Wrappers around a global adapter must expose
 // this capability to keep upstream resolution working.
 type SystemForwarder interface {
-	Forward(context.Context, []byte) ([]byte, bool)
+	Forward(ctx context.Context, message []byte) ([]byte, bool)
 }
 
 // SystemConfig identifies the OS resolver rules belonging to an instance.
@@ -71,39 +74,42 @@ type SystemConfig struct {
 // System is the operating system's resolver adapter.
 type System struct {
 	driver  systemDriver
-	current []string
 	addr    netip.Addr
+	current []string
 	mu      sync.Mutex
 }
 
 // systemDriver takes validated, normalized registrations on port 53.
 type systemDriver interface {
-	Sweep(context.Context) error
-	Open(context.Context, netip.Addr) (netip.Addr, error)
-	Install(context.Context, []string) error
-	Close(context.Context) error
+	Sweep(ctx context.Context) error
+	Open(ctx context.Context, addr netip.Addr) (netip.Addr, error)
+	Install(ctx context.Context, suffixes []string) error
+	Close(ctx context.Context) error
 }
 
-// systemInstallUnchanged marks a driver rejection before any system writes.
-type systemInstallUnchanged struct{ error }
+// systemInstallUnchangedError marks a driver rejection before any system writes.
+type systemInstallUnchangedError struct{ error }
 
-func (e *systemInstallUnchanged) Unwrap() error { return e.error }
+func (e *systemInstallUnchangedError) Unwrap() error { return e.error }
 
 // NewSystemDNS creates an adapter for the system resolver.
 func NewSystemDNS(c SystemConfig) (*System, error) {
 	if c.Instance == "" {
-		return nil, &FieldError{Field: "Instance", Err: errors.New("must be nonempty")}
+		return nil, &FieldError{Field: "Instance", Err: errEmpty}
 	}
 	driver, err := newSystemDNS(c)
 	if err != nil {
 		return nil, err
 	}
-	return &System{driver: driver}, nil
+	return driver, nil
 }
 
-func instanceTag(instance string) (string, byte) {
-	h := sha256.Sum256([]byte(instance))
-	return hex.EncodeToString(h[:5]), h[5]
+func instanceTag(instance string) string {
+	return tagFromDigest(sha256.Sum256([]byte(instance)))
+}
+
+func tagFromDigest(h [sha256.Size]byte) string {
+	return hex.EncodeToString(h[:5])
 }
 
 // Sweep removes stale registrations while the adapter is closed.
@@ -124,7 +130,7 @@ func (s *System) Open(ctx context.Context, addr netip.Addr) (netip.Addr, error) 
 		return netip.Addr{}, ErrOpen
 	}
 	if !addr.IsLoopback() {
-		return netip.Addr{}, &FieldError{Field: "Address", Err: errors.New("must be loopback")}
+		return netip.Addr{}, &FieldError{Field: "Address", Err: errLoopback}
 	}
 	a, err := s.driver.Open(ctx, addr)
 	if err == nil {
@@ -148,7 +154,7 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) error {
 	for i, suffix := range opts.Suffixes {
 		suffix = normalize(suffix)
 		if !validName(suffix) {
-			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Suffixes[%d]", i), Err: errors.New("invalid DNS suffix")})
+			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Suffixes[%d]", i), Err: errDNSSuffix})
 			continue
 		}
 		want = append(want, suffix)
@@ -159,8 +165,7 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) error {
 	slices.Sort(want)
 	want = slices.Compact(want)
 	if err := s.driver.Install(ctx, want); err != nil {
-		var unchanged *systemInstallUnchanged
-		if errors.As(err, &unchanged) {
+		if _, unchanged := errors.AsType[*systemInstallUnchangedError](err); unchanged {
 			return wrapSystemError(err)
 		}
 		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
@@ -201,8 +206,8 @@ func (s *System) Forward(ctx context.Context, message []byte) ([]byte, bool) {
 }
 
 func systemPortError(port uint16) *FieldError {
-	if port != 0 && port != 53 {
-		return &FieldError{Field: "Port", Err: errors.New("system DNS requires port 53")}
+	if port != 0 && port != dnsPort {
+		return &FieldError{Field: "Port", Err: errSystemPort}
 	}
 	return nil
 }

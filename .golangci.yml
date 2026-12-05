@@ -1,0 +1,54 @@
+version: "2"
+
+linters:
+  # The strict set: every linter, minus the exclusions below that all the
+  # libraries share. A library lists its own further exclusions with reasons.
+  default: all
+  disable:
+    # Formatting and naming style that gofmt and the code's idiom already
+    # settle: blank-line placement, short names in short scopes, the
+    # if err := f(); err != nil form, embedded-field spacing, line length.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    # Zero values are ready to use; literals name only the fields they set.
+    - exhaustruct
+    - exhaustruct_v5
+    # Functions are ordered by topic, next to the code they serve.
+    - funcorder
+    # Deprecated, replaced by gomodguard_v2.
+    - gomodguard
+    # Import rules belong to each module's go.mod, not to a lint allowlist.
+    - depguard
+  settings:
+    govet:
+      enable-all: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # The system resolver directory must stay readable by every user,
+      # as the system creates it.
+      - path: 'resolverfiles\.go$'
+        linters: [gosec]
+        text: 'G301'
+      # The Linux backend runs the resolver tool found when probing; the
+      # Darwin test queries the system resolver for its own test names.
+      - path: '(system_linux|system_native_darwin_test)\.go$'
+        linters: [gosec]
+        text: 'G204'
+      # The example configures system DNS and binds port 53: it is compiled
+      # but must not run under go test.
+      - path: 'example_test\.go$'
+        linters: [testableexamples]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

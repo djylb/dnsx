@@ -1,4 +1,4 @@
-package dnsx
+package dnsx_test
 
 import (
 	"context"
@@ -13,10 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/dnsx"
 	"github.com/djylb/lifecycle"
 )
 
+const backendResolvconf = "resolvconf"
+
 func TestNativeLinuxBackend(t *testing.T) {
+	t.Parallel()
 	backend := os.Getenv("DNSX_LINUX_BACKEND")
 	if backend == "" {
 		t.Skip("requires a private namespace with a DNS manager")
@@ -25,83 +29,19 @@ func TestNativeLinuxBackend(t *testing.T) {
 	defer cancel()
 	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
 	t.Cleanup(func() { scope.Close(nil); <-scope.Finished() })
-	var libc net.ListenConfig
 	listen := func(ctx context.Context, ap netip.AddrPort) (net.PacketConn, net.Listener, error) {
-		pc, err := libc.ListenPacket(ctx, "udp", ap.String())
-		if err != nil {
-			return nil, nil, err
-		}
-		ln, err := libc.Listen(ctx, "tcp", ap.String())
-		if err != nil {
-			_ = pc.Close()
-			return nil, nil, err
-		}
-		return pc, ln, nil
+		return listenTestSockets(ctx, ap.String(), ap.String())
 	}
 	private := netip.MustParseAddr("192.0.2.10")
 	public := netip.MustParseAddr("192.0.2.20")
-	if backend == "resolvconf" {
-		lo := netip.MustParseAddr("127.0.0.1")
-		pc, ln, err := listen(ctx, netip.AddrPortFrom(lo, 53))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Start(ServerConfig{Scope: scope, Addr: lo, UDP: pc, TCP: ln, OnQuery: func(b []byte) ([]byte, bool) {
-			q, code, ok := ParseQuery(b)
-			return Reply(q, code, []Record{{Name: q.Name, Type: TypeA, TTL: time.Second, Data: public.AsSlice()}}), ok
-		}}); err != nil {
-			t.Fatal(err)
-		}
+	if backend == backendResolvconf {
+		startTestUpstream(ctx, t, scope, public, listen)
 	}
-	opts := SystemConfig{Instance: t.Name()}
-	if backend == "resolvconf" {
-		if _, err := NewSystemDNS(opts); !errors.Is(err, ErrUnavailable) {
-			t.Fatalf("resolvconf available without opt-in: %v", err)
-		}
-		opts.AllowResolvconf = true
-	}
-	system, err := NewSystemDNS(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("backend %T", system.driver)
-	switch actual := system.driver.(type) {
-	case *linuxDNS:
-		if backend != "resolved" {
-			t.Fatalf("unexpected %T", actual)
-		}
-	case *networkManagerDNS:
-		if backend != "nm" {
-			t.Fatalf("unexpected %T", actual)
-		}
-	case *resolvconfDNS:
-		if backend != "resolvconf" {
-			t.Fatalf("unexpected %T", actual)
-		}
-	default:
-		t.Fatalf("unexpected %T", actual)
-	}
+	system, opts := nativeLinuxSystem(t, backend)
 	if err := system.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var zones Resolver
-	const suffix = "verify.example.com"
-	if err := zones.Update("test", Zone{Suffix: suffix, OnLookup: func(q Question) Answer {
-		if q.Name == "answer."+suffix {
-			return Answer{Records: []Record{{Name: q.Name, Type: TypeA, Data: private.AsSlice()}}}
-		}
-		return Answer{Code: RCodeNXDomain}
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	lb, err := NewLoopbacks(LoopbackConfig[netip.Addr]{Instance: t.Name()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := ListenLocal(ListenConfig[netip.Addr]{Scope: scope, OnQuery: zones.Handle, Loopbacks: lb, System: system, OnListen: listen})
-	if err != nil || result.System == nil {
-		t.Fatalf("listen: %v / %v", err, result.SystemError)
-	}
+	startNativeLinuxResolver(t, scope, system, private, listen)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -109,57 +49,132 @@ func TestNativeLinuxBackend(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := system.Install(ctx, InstallOptions{Suffixes: []string{suffix}}); err != nil {
+	if err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
 		t.Fatal(err)
 	}
-	check := func(name string, expected netip.Addr) {
-		t.Helper()
-		queryCtx, stop := context.WithTimeout(ctx, 4*time.Second)
-		defer stop()
-		for {
-			cmd := exec.CommandContext(queryCtx, "getent", "ahostsv4", name)
-			out, err := cmd.CombinedOutput()
-			if err == nil && slices.Contains(strings.Fields(string(out)), expected.String()) {
-				break
-			}
-			// NetworkManager starts its DNS process asynchronously after
-			// applying its connection. Query the real resolver until ready.
-			if backend != "nm" || queryCtx.Err() != nil {
-				config, readErr := os.ReadFile("/etc/resolv.conf")
-				t.Fatalf("system lookup %s: %s (%v), resolv.conf: %s (%v)", name, out, err, config, readErr)
-			}
+	checkNativeLinuxLookup(ctx, t, backend, "answer."+suffix, private, func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "getent", "ahostsv4", "answer."+suffix)
+	})
+	if backend == backendResolvconf {
+		checkNativeLinuxLookup(ctx, t, backendResolvconf, "upstream.example.net", public, func(ctx context.Context) *exec.Cmd {
+			return exec.CommandContext(ctx, "getent", "ahostsv4", "upstream.example.net")
+		})
+		// A standalone cleanup can restore the preceding configuration when
+		// the previous adapter never got to Close.
+		recovery, createErr := dnsx.NewSystemDNS(opts)
+		if createErr != nil {
+			t.Fatal(createErr)
 		}
-
-		t.Logf("getent %s = %s", name, expected)
-	}
-	check("answer."+suffix, private)
-	if backend == "resolvconf" {
-		check("upstream.example.net", public)
-		// A standalone cleanup can restore the preceding configuration
-		// when the previous adapter never got to Close.
-		cleanup, err := NewSystemDNS(opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := cleanup.Sweep(ctx); err != nil {
-			t.Fatal(err)
-		}
-		check("recovered.example.net", public)
+		checkResolvconfRecovery(ctx, t, recovery, public)
 	}
 	if err := system.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if backend == "resolvconf" {
-		a, err := readNameservers()
+	checkLinuxBackendClosed(t, backend)
+}
+
+func nativeLinuxSystem(t *testing.T, backend string) (*dnsx.System, dnsx.SystemConfig) {
+	t.Helper()
+	opts := dnsx.SystemConfig{Instance: t.Name()}
+	if backend == backendResolvconf {
+		if _, err := dnsx.NewSystemDNS(opts); !errors.Is(err, dnsx.ErrUnavailable) {
+			t.Fatalf("resolvconf available without opt-in: %v", err)
+		}
+		opts.AllowResolvconf = true
+	}
+	system, createErr := dnsx.NewSystemDNS(opts)
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	actual := dnsx.LinuxBackendName(system)
+	if actual != backend {
+		t.Fatalf("backend = %s, want %s", actual, backend)
+	}
+	return system, opts
+}
+
+const suffix = "verify.example.com"
+
+func startNativeLinuxResolver(t *testing.T, scope *lifecycle.Scope, system *dnsx.System, private netip.Addr, listen func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error)) {
+	t.Helper()
+	var zones dnsx.Resolver
+	if err := zones.Update("test", dnsx.Zone{Suffix: suffix, OnLookup: func(q dnsx.Question) dnsx.Answer {
+		if q.Name == "answer."+suffix {
+			return dnsx.Answer{Records: []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, Data: private.AsSlice()}}}
+		}
+		return dnsx.Answer{Code: dnsx.RCodeNXDomain}
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	lb, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[netip.Addr]{Instance: t.Name()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{Scope: scope, OnQuery: zones.Handle, Loopbacks: lb, System: system, OnListen: listen})
+	if err != nil || result.System == nil {
+		t.Fatalf("listen: %v / %v", err, result.SystemError)
+	}
+}
+
+func checkLinuxBackendClosed(t *testing.T, backend string) {
+	t.Helper()
+	if backend == backendResolvconf {
+		a, err := dnsx.ReadNameservers()
 		if err != nil || fmt.Sprint(a) != "[127.0.0.1]" {
 			t.Fatalf("restored nameservers %v: %v", a, err)
 		}
 	}
-	if backend != "resolvconf" {
-		link := newLinux(t.Name()).name
+	if backend != backendResolvconf {
+		link := dnsx.NewLinuxTestDriver(t.Name()).Name()
 		if _, err := net.InterfaceByName(link); err == nil {
 			t.Fatalf("owned link %s remained after close", link)
 		}
 	}
 	t.Log("original configuration restored")
+}
+
+func startTestUpstream(ctx context.Context, t *testing.T, scope *lifecycle.Scope, public netip.Addr, listen func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error)) {
+	t.Helper()
+	lo := netip.MustParseAddr("127.0.0.1")
+	pc, ln, err := listen(ctx, netip.AddrPortFrom(lo, 53))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dnsx.Start(dnsx.ServerConfig{Scope: scope, Addr: lo, UDP: pc, TCP: ln, OnQuery: func(b []byte) ([]byte, bool) {
+		q, code, ok := dnsx.ParseQuery(b)
+		return dnsx.Reply(q, code, []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, TTL: time.Second, Data: public.AsSlice()}}), ok
+	}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkNativeLinuxLookup(ctx context.Context, t *testing.T, backend, name string, expected netip.Addr, query func(context.Context) *exec.Cmd) {
+	t.Helper()
+	queryCtx, stop := context.WithTimeout(ctx, 4*time.Second)
+	defer stop()
+	for {
+		cmd := query(queryCtx)
+		out, err := cmd.CombinedOutput()
+		if err == nil && slices.Contains(strings.Fields(string(out)), expected.String()) {
+			break
+		}
+		// NetworkManager starts its DNS process asynchronously after
+		// applying its connection. Query the real resolver until ready.
+		if backend != "nm" || queryCtx.Err() != nil {
+			config, readErr := os.ReadFile("/etc/resolv.conf")
+			t.Fatalf("system lookup %s: %s (%v), resolv.conf: %s (%v)", name, out, err, config, readErr)
+		}
+	}
+
+	t.Logf("getent %s = %s", name, expected)
+}
+
+func checkResolvconfRecovery(ctx context.Context, t *testing.T, cleanup *dnsx.System, public netip.Addr) {
+	t.Helper()
+	if err := cleanup.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkNativeLinuxLookup(ctx, t, backendResolvconf, "recovered.example.net", public, func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "getent", "ahostsv4", "recovered.example.net")
+	})
 }

@@ -1,4 +1,4 @@
-package dnsx
+package dnsx_test
 
 import (
 	"encoding/binary"
@@ -11,12 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/dnsx"
 	"github.com/djylb/timeshim"
 )
 
-func wireQuery(t *testing.T, name string, typ Type) []byte {
+func wireQuery(t *testing.T, name string, typ dnsx.Type) []byte {
 	t.Helper()
-	q, err := NewQuery(Question{Name: name, Type: typ, ID: 7})
+	q, err := dnsx.NewQuery(dnsx.Question{Name: name, Type: typ, ID: 7})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,72 +25,70 @@ func wireQuery(t *testing.T, name string, typ Type) []byte {
 }
 
 func TestWireAddressResponses(t *testing.T) {
-	raw := wireQuery(t, "WWW.Example.", TypeAAAA)
-	q, code, ok := ParseQuery(raw)
-	if !ok || code != RCodeOK || q.Name != "www.example" {
+	t.Parallel()
+	raw := wireQuery(t, "WWW.Example.", dnsx.TypeAAAA)
+	q, code, ok := dnsx.ParseQuery(raw)
+	if !ok || code != dnsx.RCodeOK || q.Name != "www.example" {
 		t.Fatalf("query %+v, %v, %v", q, code, ok)
 	}
 	raw[13] = 'x'
 	ip := netip.MustParseAddr("2001:db8::1")
-	records := make([]Record, 50)
+	records := make([]dnsx.Record, 50)
 	for i := range records {
-		records[i] = Record{Name: q.Name, Type: TypeAAAA, TTL: time.Duration(1<<63 - 1), Data: ip.AsSlice()}
+		records[i] = dnsx.Record{Name: q.Name, Type: dnsx.TypeAAAA, TTL: time.Duration(1<<63 - 1), Data: ip.AsSlice()}
 	}
-	small := ReplyUDP(q, RCodeOK, records)
-	full := Reply(q, RCodeOK, records)
+	small := dnsx.ReplyUDP(q, dnsx.RCodeOK, records)
+	full := dnsx.Reply(q, dnsx.RCodeOK, records)
 	if len(small) > 512 || small[2]&2 == 0 || full[2]&2 != 0 || binary.BigEndian.Uint16(full[6:]) != 50 {
 		t.Fatalf("small=%d full=%d", len(small), len(full))
 	}
-	if small[13] != 'W' || binary.BigEndian.Uint32(full[len(full)-22:]) != ^uint32(0) {
-		t.Fatal("question case or TTL was lost")
-	}
-	if _, _, ok := ParseQuery(full); ok {
-		t.Fatal("parsed response as query")
-	}
+	checkWireAnswer(t, small, full)
 }
 
 func TestBadQueriesAndEDNS(t *testing.T) {
-	q := wireQuery(t, "ok.test", TypeA)
-	for i := range len(q) {
-		_, code, ok := ParseQuery(q[:i])
-		if i < HeaderLen && ok || i >= HeaderLen && (!ok || code != RCodeFormErr) {
+	t.Parallel()
+	q := wireQuery(t, "ok.test", dnsx.TypeA)
+	for i := range q {
+		_, code, ok := dnsx.ParseQuery(q[:i])
+		if i < dnsx.HeaderLen && ok || i >= dnsx.HeaderLen && (!ok || code != dnsx.RCodeFormErr) {
 			t.Fatalf("truncated at %d: %v %v", i, code, ok)
 		}
 	}
+}
+
+func TestQueryEDNS(t *testing.T) {
+	t.Parallel()
+	q := wireQuery(t, "ok.test", dnsx.TypeA)
 	q[11] = 1
 	q = append(q, 0, 0, 41, 0x05, 0xd0, 0, 0, 0, 0, 0, 0)
-	x, code, ok := ParseQuery(q)
-	if !ok || code != RCodeOK || x.udpSize != 1232 {
+	x, code, ok := dnsx.ParseQuery(q)
+	if !ok || code != dnsx.RCodeOK || dnsx.QueryUDPSize(x) != 1232 {
 		t.Fatalf("EDNS: %+v %v %v", x, code, ok)
 	}
-	if r := ReplyUDP(x, RCodeOK, nil); binary.BigEndian.Uint16(r[10:]) != 1 {
+	if r := dnsx.ReplyUDP(x, dnsx.RCodeOK, nil); binary.BigEndian.Uint16(r[10:]) != 1 {
 		t.Fatal("reply lost the OPT record")
 	}
 	q[len(q)-5] = 1
-	if x, code, _ := ParseQuery(q); code != RCodeBadVersion || ReplyUDP(x, code, nil)[len(q)-6] != 1 {
+	if x, code, _ := dnsx.ParseQuery(q); code != dnsx.RCodeBadVersion || dnsx.ReplyUDP(x, code, nil)[len(q)-6] != 1 {
 		t.Fatalf("EDNS version mismatch %v", code)
 	}
-	if _, code, _ := ParseQuery(q[:len(q)-1]); code != RCodeFormErr {
+	if _, code, _ := dnsx.ParseQuery(q[:len(q)-1]); code != dnsx.RCodeFormErr {
 		t.Fatalf("short EDNS: %v", code)
-	}
-	for _, name := range []string{"a..b", "a/test", "a\n.test"} {
-		if _, err := NewQuery(Question{Name: name}); !errors.Is(err, ErrInvalid) {
-			t.Errorf("%q: %v", name, err)
-		}
 	}
 }
 
 func TestZonesPrecedenceAndRemoval(t *testing.T) {
-	r := new(Resolver)
+	t.Parallel()
+	r := new(dnsx.Resolver)
 	ip := netip.MustParseAddr("127.0.0.1")
 	for _, c := range []struct {
 		id, suffix string
-		code       RCode
+		code       dnsx.RCode
 	}{
-		{"first", "Example.", RCodeOK}, {"second", "example", RCodeRefused}, {"nested", "sub.example", RCodeNXDomain},
+		{"first", "Example.", dnsx.RCodeOK}, {"second", "example", dnsx.RCodeRefused}, {"nested", "sub.example", dnsx.RCodeNXDomain},
 	} {
-		if err := r.Update(c.id, Zone{Suffix: c.suffix, OnLookup: func(q Question) Answer {
-			return Answer{Code: c.code, Records: []Record{{Name: q.Name, Type: TypeA, TTL: time.Minute, Data: ip.AsSlice()}}}
+		if err := r.Update(c.id, dnsx.Zone{Suffix: c.suffix, OnLookup: func(q dnsx.Question) dnsx.Answer {
+			return dnsx.Answer{Code: c.code, Records: []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, TTL: time.Minute, Data: ip.AsSlice()}}}
 		}}); err != nil {
 			t.Fatal(err)
 		}
@@ -97,20 +96,20 @@ func TestZonesPrecedenceAndRemoval(t *testing.T) {
 	if r.Owner("EXAMPLE") != "first" || !slices.Equal(r.Suffixes(), []string{"example", "sub.example"}) {
 		t.Fatal("zone precedence")
 	}
-	check := func(name string, code RCode) {
+	check := func(name string, code dnsx.RCode) {
 		t.Helper()
-		resp, ok := r.Handle(wireQuery(t, name, TypeA))
-		if !ok || RCode(resp[3]&15) != code {
+		resp, ok := r.Handle(wireQuery(t, name, dnsx.TypeA))
+		if !ok || dnsx.RCode(resp[3]&15) != code {
 			t.Fatalf("%s -> %x, %v", name, resp, ok)
 		}
 	}
-	check("www.example", RCodeOK)
-	check("www.sub.example", RCodeNXDomain)
-	if err := r.Update("first", Zone{}); err != nil {
+	check("www.example", dnsx.RCodeOK)
+	check("www.sub.example", dnsx.RCodeNXDomain)
+	if err := r.Update("first", dnsx.Zone{}); err != nil {
 		t.Fatal(err)
 	}
-	check("www.example", RCodeRefused)
-	if _, ok := r.Handle(wireQuery(t, "notexample", TypeA)); ok {
+	check("www.example", dnsx.RCodeRefused)
+	if _, ok := r.Handle(wireQuery(t, "notexample", dnsx.TypeA)); ok {
 		t.Fatal("matched a partial label")
 	}
 }
@@ -122,10 +121,11 @@ func (k testLeaseKey) AppendBinary(dst []byte) ([]byte, error) {
 }
 
 func TestLoopbackLeaseHoldAndReload(t *testing.T) {
+	t.Parallel()
 	clock := timeshim.NewFake(time.Unix(1, 0))
-	var saved LoopbackSnapshot[testLeaseKey]
-	c := LoopbackConfig[testLeaseKey]{Prefix: netip.MustParsePrefix("127.100.0.0/30"), Clock: clock, Hold: time.Minute, OnChange: func(in LoopbackSnapshot[testLeaseKey]) { saved = in }}
-	l, err := NewLoopbacks(c)
+	var saved dnsx.LoopbackSnapshot[testLeaseKey]
+	c := dnsx.LoopbackConfig[testLeaseKey]{Prefix: netip.MustParsePrefix("127.100.0.0/30"), Clock: clock, Hold: time.Minute, OnChange: func(in dnsx.LoopbackSnapshot[testLeaseKey]) { saved = in }}
+	l, err := dnsx.NewLoopbacks(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,11 +136,11 @@ func TestLoopbackLeaseHoldAndReload(t *testing.T) {
 	}
 	l.Keep(nil)
 	c.Initial = saved
-	r, err := NewLoopbacks(c)
+	r, err := dnsx.NewLoopbacks(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.Resolver(); !errors.Is(err, ErrPoolExhausted) {
+	if _, err = r.Resolver(); !errors.Is(err, dnsx.ErrPoolExhausted) {
 		t.Fatalf("held address %v", err)
 	}
 	clock.Advance(time.Minute)
@@ -148,49 +148,56 @@ func TestLoopbackLeaseHoldAndReload(t *testing.T) {
 		t.Fatalf("reclaimed %s %v", b, err)
 	}
 	c.Initial.Leases = append(c.Initial.Leases, c.Initial.Leases...)
-	if _, err := NewLoopbacks(c); !errors.Is(err, ErrInvalid) {
+	if _, err := dnsx.NewLoopbacks(c); !errors.Is(err, dnsx.ErrInvalid) {
 		t.Fatal(err)
 	}
 }
 
 func TestResolverFilesRestoreAfterConflict(t *testing.T) {
+	t.Parallel()
+	const foreignSuffix = "z.test"
 	dir := t.TempDir()
-	driver := &resolverFiles{dir: dir, mark: "# owner\n"}
-	s := &System{driver: driver}
+	s := dnsx.NewResolverFilesSystem(dir, "# owner\n")
 	lo := netip.MustParseAddr("127.0.0.1")
 	if _, err := s.Open(t.Context(), lo); err != nil {
 		t.Fatal(err)
 	}
-	foreign := filepath.Join(dir, "z.test")
+	foreign := filepath.Join(dir, foreignSuffix)
 	if err := os.WriteFile(foreign, []byte("nameserver 192.0.2.1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Install(t.Context(), InstallOptions{Suffixes: []string{"old.test"}}); err != nil {
+	if err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"old.test"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Install(t.Context(), InstallOptions{Suffixes: []string{"new.test", "z.test"}}); err == nil {
+	if err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"new.test", foreignSuffix}}); err == nil {
 		t.Fatal("overwrote conflicting file")
 	}
-	for path, present := range map[string]bool{"old.test": true, "new.test": false, "z.test": true} {
+	for path, present := range map[string]bool{"old.test": true, "new.test": false, foreignSuffix: true} {
 		_, err := os.Stat(filepath.Join(dir, path))
 		if present && err != nil || !present && !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s: %v", path, err)
 		}
 	}
-	if err := s.Install(t.Context(), InstallOptions{Suffixes: []string{"../outside"}}); !errors.Is(err, ErrInvalid) {
+	checkResolverFilesCleanup(t, s, dir, foreignSuffix)
+}
+
+func checkResolverFilesCleanup(t *testing.T, s *dnsx.System, dir, foreignSuffix string) {
+	t.Helper()
+	if err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"../outside"}}); !errors.Is(err, dnsx.ErrInvalid) {
 		t.Fatal(err)
 	}
 	if err := s.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	files, err := os.ReadDir(dir)
-	if err != nil || len(files) != 1 || files[0].Name() != "z.test" {
+	if err != nil || len(files) != 1 || files[0].Name() != foreignSuffix {
 		t.Fatalf("remaining %v, %v", files, err)
 	}
 }
 
 func TestLoopbackBusyAndReconsidered(t *testing.T) {
-	l, err := NewLoopbacks(LoopbackConfig[testLeaseKey]{Prefix: netip.MustParsePrefix("127.100.0.0/30")})
+	t.Parallel()
+	l, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[testLeaseKey]{Prefix: netip.MustParsePrefix("127.100.0.0/30")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +206,7 @@ func TestLoopbackBusyAndReconsidered(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Busy(a)
-	if _, err := l.Resolver(); !errors.Is(err, ErrPoolExhausted) {
+	if _, err := l.Resolver(); !errors.Is(err, dnsx.ErrPoolExhausted) {
 		t.Fatalf("busy pool: %v", err)
 	}
 	l.ReconsiderBusy([]netip.Addr{a})
@@ -209,26 +216,28 @@ func TestLoopbackBusyAndReconsidered(t *testing.T) {
 }
 
 func TestLimitUDPClampsEDNSAdvertisement(t *testing.T) {
-	q := wireQuery(t, "edns.test", TypeA)
+	t.Parallel()
+	q := wireQuery(t, "edns.test", dnsx.TypeA)
 	q[11] = 1
 	q = append(q, 0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0) // OPT advertises 4096 bytes
-	if got := LimitUDP(q, make([]byte, 1232)); len(got) != 1232 {
+	if got := dnsx.LimitUDP(q, make([]byte, 1232)); len(got) != 1232 {
 		t.Fatalf("1232-byte reply became %d bytes", len(got))
 	}
-	got := LimitUDP(q, make([]byte, 1233))
+	got := dnsx.LimitUDP(q, make([]byte, 1233))
 	if len(got) >= 1232 || got[2]&2 == 0 {
 		t.Fatalf("oversized reply length %d, flags %x", len(got), got[2:4])
 	}
 }
 
 func TestLoopbackResolverAndZeroKey(t *testing.T) {
-	var snapshot LoopbackSnapshot[testLeaseKey]
+	t.Parallel()
+	var snapshot dnsx.LoopbackSnapshot[testLeaseKey]
 	clock := timeshim.NewFake(time.Unix(1, 0))
-	c := LoopbackConfig[testLeaseKey]{
+	c := dnsx.LoopbackConfig[testLeaseKey]{
 		Clock: clock, Prefix: netip.MustParsePrefix("127.100.0.0/29"),
-		OnChange: func(s LoopbackSnapshot[testLeaseKey]) { snapshot = s },
+		OnChange: func(s dnsx.LoopbackSnapshot[testLeaseKey]) { snapshot = s },
 	}
-	pool, err := NewLoopbacks(c)
+	pool, err := dnsx.NewLoopbacks(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,10 +249,16 @@ func TestLoopbackResolverAndZeroKey(t *testing.T) {
 	if err != nil || zero == resolver {
 		t.Fatalf("zero key = %s, %v; resolver = %s", zero, err, resolver)
 	}
-	if _, err := pool.Assign(1); err != nil {
-		t.Fatal(err)
+	if _, assignErr := pool.Assign(1); assignErr != nil {
+		t.Fatal(assignErr)
 	}
 	pool.Keep(func(k testLeaseKey) bool { return k == 0 })
+	checkLeaseSnapshot(t, snapshot, resolver, clock.Now())
+	checkRestoredLeases(t, c, &snapshot, resolver, zero)
+}
+
+func checkLeaseSnapshot(t *testing.T, snapshot dnsx.LoopbackSnapshot[testLeaseKey], resolver netip.Addr, now time.Time) {
+	t.Helper()
 	if snapshot.Resolver != resolver || len(snapshot.Leases) != 2 {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
@@ -253,14 +268,18 @@ func TestLoopbackResolverAndZeroKey(t *testing.T) {
 	for _, lease := range snapshot.Leases {
 		want := time.Time{}
 		if lease.Key == 1 {
-			want = clock.Now()
+			want = now
 		}
 		if !lease.Released.Equal(want) {
 			t.Fatalf("released at %v, want %v for %+v", lease.Released, want, lease.Key)
 		}
 	}
-	c.Initial = snapshot
-	pool, err = NewLoopbacks(c)
+}
+
+func checkRestoredLeases(t *testing.T, c dnsx.LoopbackConfig[testLeaseKey], snapshot *dnsx.LoopbackSnapshot[testLeaseKey], resolver, zero netip.Addr) {
+	t.Helper()
+	c.Initial = *snapshot
+	pool, err := dnsx.NewLoopbacks(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +294,7 @@ func TestLoopbackResolverAndZeroKey(t *testing.T) {
 		t.Fatalf("snapshot after busy resolver = %+v", snapshot)
 	}
 	c.Initial.Resolver = zero
-	if _, err := NewLoopbacks(c); !errors.Is(err, ErrInvalid) {
+	if _, err := dnsx.NewLoopbacks(c); !errors.Is(err, dnsx.ErrInvalid) {
 		t.Fatalf("resolver overlaps keyed lease: %v", err)
 	}
 }
@@ -285,23 +304,25 @@ type interfaceLeaseKey struct{ value any }
 func (interfaceLeaseKey) AppendBinary(dst []byte) ([]byte, error) { return dst, nil }
 
 func TestLoopbackRuntimeKeyValidation(t *testing.T) {
-	pool, err := NewLoopbacks(LoopbackConfig[interfaceLeaseKey]{})
+	t.Parallel()
+	pool, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[interfaceLeaseKey]{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Assign(interfaceLeaseKey{value: []int{1}}); !errors.Is(err, ErrInvalid) {
+	if _, err := pool.Assign(interfaceLeaseKey{value: []int{1}}); !errors.Is(err, dnsx.ErrInvalid) {
 		t.Fatalf("incomparable key: %v", err)
 	}
-	if _, err := pool.Assign(interfaceLeaseKey{value: math.NaN()}); !errors.Is(err, ErrInvalid) {
+	if _, err := pool.Assign(interfaceLeaseKey{value: math.NaN()}); !errors.Is(err, dnsx.ErrInvalid) {
 		t.Fatalf("NaN key: %v", err)
 	}
 }
 
 func TestLoopbackDeterministicPlacement(t *testing.T) {
-	c := LoopbackConfig[testLeaseKey]{Instance: "office"}
-	assign := func(c LoopbackConfig[testLeaseKey], keys ...testLeaseKey) netip.Addr {
+	t.Parallel()
+	c := dnsx.LoopbackConfig[testLeaseKey]{Instance: "office"}
+	assign := func(c dnsx.LoopbackConfig[testLeaseKey], keys ...testLeaseKey) netip.Addr {
 		t.Helper()
-		pool, err := NewLoopbacks(c)
+		pool, err := dnsx.NewLoopbacks(c)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -336,9 +357,10 @@ func (brokenLeaseKey) AppendBinary([]byte) ([]byte, error) {
 }
 
 func TestLoopbackEncodingError(t *testing.T) {
+	t.Parallel()
 	changes := 0
-	pool, err := NewLoopbacks(LoopbackConfig[brokenLeaseKey]{
-		OnChange: func(LoopbackSnapshot[brokenLeaseKey]) { changes++ },
+	pool, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[brokenLeaseKey]{
+		OnChange: func(dnsx.LoopbackSnapshot[brokenLeaseKey]) { changes++ },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -349,5 +371,24 @@ func TestLoopbackEncodingError(t *testing.T) {
 	}
 	if !errors.Is(err, errTestLeaseEncoding) || err.Error() == errTestLeaseEncoding.Error() || changes != 0 {
 		t.Fatalf("error = %v, snapshot changes = %d; want a wrapped encoding error and no changes", err, changes)
+	}
+}
+
+func checkWireAnswer(t *testing.T, small, full []byte) {
+	t.Helper()
+	if small[13] != 'W' || binary.BigEndian.Uint32(full[len(full)-22:]) != ^uint32(0) {
+		t.Fatal("question case or TTL was lost")
+	}
+	if _, _, ok := dnsx.ParseQuery(full); ok {
+		t.Fatal("parsed response as query")
+	}
+}
+
+func TestNewQueryRejectsInvalidNames(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"a..b", "a/test", "a\n.test"} {
+		if _, err := dnsx.NewQuery(dnsx.Question{Name: name}); !errors.Is(err, dnsx.ErrInvalid) {
+			t.Errorf("%q: %v", name, err)
+		}
 	}
 }

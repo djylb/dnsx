@@ -9,9 +9,11 @@ import (
 	"strings"
 )
 
+var errConnectionInUse = errors.New("connection name is already in use")
+
 type networkManagerDNS struct {
-	link string
 	addr netip.Addr
+	link string
 	open bool
 }
 
@@ -24,7 +26,7 @@ func (d *networkManagerDNS) Sweep(ctx context.Context) error { return d.remove(c
 
 func (d *networkManagerDNS) Open(ctx context.Context, _ netip.Addr) (netip.Addr, error) {
 	_, err := command(ctx, nil, "nmcli", "connection", "add", "save", "no", "type", "dummy", "ifname", d.link, "con-name", d.link,
-		"connection.autoconnect", "no", "ipv4.method", "manual", "ipv4.addresses", netip.PrefixFrom(d.addr, 32).String(),
+		"connection.autoconnect", "no", "ipv4.method", "manual", "ipv4.addresses", netip.PrefixFrom(d.addr, ipv4Bits).String(),
 		"ipv4.never-default", "yes", "ipv6.method", "disabled")
 	if err != nil {
 		return netip.Addr{}, err
@@ -72,7 +74,7 @@ func (d *networkManagerDNS) remove(ctx context.Context) error {
 	}
 	s := strings.Fields(string(fields))
 	if !slices.Contains(s, "dummy") || !slices.Contains(s, d.link) {
-		return errors.New("connection name is already in use")
+		return errConnectionInUse
 	}
 	if _, err = command(ctx, nil, "nmcli", "connection", "delete", "id", d.link); err != nil {
 		return err

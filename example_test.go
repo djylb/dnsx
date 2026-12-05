@@ -45,8 +45,8 @@ func ExampleListenLocal() {
 		panic(err)
 	}
 	// The application holds an exclusive lock for instance at this point.
-	if err := system.Sweep(ctx); err != nil {
-		panic(err)
+	if sweepErr := system.Sweep(ctx); sweepErr != nil {
+		panic(sweepErr)
 	}
 
 	pool, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[netip.Addr]{Instance: instance})
@@ -54,41 +54,61 @@ func ExampleListenLocal() {
 		panic(err)
 	}
 	var zones dnsx.Resolver
-	if err := zones.Update(instance, dnsx.Zone{Suffix: suffix}); err != nil {
-		panic(err)
+	if zoneErr := zones.Update(instance, dnsx.Zone{Suffix: suffix}); zoneErr != nil {
+		panic(zoneErr)
 	}
-	var sockets net.ListenConfig
-	listener, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{
-		Scope: scope, Loopbacks: pool, System: system, OnQuery: zones.Handle,
-		OnListen: func(ctx context.Context, bind netip.AddrPort) (net.PacketConn, net.Listener, error) {
-			udp, err := sockets.ListenPacket(ctx, "udp", bind.String())
-			if err != nil {
-				return nil, nil, err
-			}
-			tcp, err := sockets.Listen(ctx, "tcp", bind.String())
-			return udp, tcp, err // ListenLocal also owns sockets returned with an error.
-		},
-	})
+	listener, err := openExampleListener(scope, pool, system, zones.Handle)
 	if err != nil {
 		panic(err)
 	}
-	defer func() {
-		if err := listener.Server.Close(); err != nil {
-			panic(err)
-		}
-	}()
-	if listener.System == nil {
-		return // the local resolver is still available at listener.Addr
+	defer closeExampleServer(listener.Server)
+	if listener.System != nil {
+		defer closeExampleSystem(ctx, listener.System)
+		installExampleSystem(ctx, listener, suffix)
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := listener.System.Close(cleanup); err != nil {
-			panic(err)
-		}
-	}()
+	// Serve until the application shuts down.
+}
+
+func openExampleListener(scope *lifecycle.Scope, pool *dnsx.Loopbacks[netip.Addr], system *dnsx.System, handler dnsx.Handler) (dnsx.Listener, error) {
+	listener, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{
+		Scope: scope, Loopbacks: pool, System: system, OnQuery: handler,
+		OnListen: openExampleSockets,
+	})
+	if err != nil {
+		return listener, fmt.Errorf("start local DNS: %w", err)
+	}
+	return listener, nil
+}
+
+func openExampleSockets(ctx context.Context, bind netip.AddrPort) (net.PacketConn, net.Listener, error) {
+	var sockets net.ListenConfig
+	udp, err := sockets.ListenPacket(ctx, "udp", bind.String())
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen UDP: %w", err)
+	}
+	tcp, err := sockets.Listen(ctx, "tcp", bind.String())
+	if err != nil {
+		return udp, tcp, fmt.Errorf("listen TCP: %w", err) // ListenLocal owns sockets returned with an error.
+	}
+	return udp, tcp, nil
+}
+
+func closeExampleServer(server *dnsx.Server) {
+	if err := server.Close(); err != nil {
+		panic(err)
+	}
+}
+
+func closeExampleSystem(ctx context.Context, system dnsx.SystemDNS) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := system.Close(cleanup); err != nil {
+		panic(err)
+	}
+}
+
+func installExampleSystem(ctx context.Context, listener dnsx.Listener, suffix string) {
 	if err := listener.System.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}, Port: listener.Addr.Port()}); err != nil {
 		panic(err)
 	}
-	// Serve until the application shuts down.
 }

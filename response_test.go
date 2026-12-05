@@ -1,22 +1,27 @@
-package dnsx
+package dnsx_test
 
 import (
 	"bytes"
+	"embed"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"os"
-	"path/filepath"
+	"math"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/djylb/dnsx"
 )
 
 const vectorName = "eXAMPLE.tEST."
 
+//go:embed testdata/*.wire
+var wireVectors embed.FS
+
 func wireVector(tb testing.TB, name string) []byte {
 	tb.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", name+".wire"))
+	b, err := wireVectors.ReadFile("testdata/" + name + ".wire")
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -24,57 +29,73 @@ func wireVector(tb testing.TB, name string) []byte {
 }
 
 func TestResponseVectors(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, data string
 		ttl        time.Duration
-		typ        Type
-		code       RCode
+		typ        dnsx.Type
+		code       dnsx.RCode
 	}{
-		{name: "a", typ: TypeA, data: "c0000201"},
-		{name: "aaaa", typ: TypeAAAA, data: "20010db8000000000000000000000001"},
-		{name: "txt", typ: TypeTXT, data: "036e7073"},
-		{name: "nodata", typ: TypeTXT, ttl: 12 * time.Second},
-		{name: "nxdomain", typ: TypeTXT, code: RCodeNXDomain, ttl: 12 * time.Second},
-		{name: "axfr", typ: 252, code: RCodeNotImp},
+		{name: "a", typ: dnsx.TypeA, data: "c0000201"},
+		{name: "aaaa", typ: dnsx.TypeAAAA, data: "20010db8000000000000000000000001"},
+		{name: "txt", typ: dnsx.TypeTXT, data: "036e7073"},
+		{name: "nodata", typ: dnsx.TypeTXT, ttl: 12 * time.Second},
+		{name: "nxdomain", typ: dnsx.TypeTXT, code: dnsx.RCodeNXDomain, ttl: 12 * time.Second},
+		{name: "axfr", typ: 252, code: dnsx.RCodeNotImp},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := Question{Name: vectorName, ID: 7, Type: tc.typ}
+			t.Parallel()
+			q := dnsx.Question{Name: vectorName, ID: 7, Type: tc.typ}
 			b := wireVector(t, tc.name)
-			got, err := ParseResponse(b, q)
+			got, err := dnsx.ParseResponse(b, q)
 			if err != nil || got.ID != q.ID || got.RCode != tc.code || got.NegTTL != tc.ttl {
 				t.Fatalf("response = %+v, %v", got, err)
 			}
-			if tc.data == "" {
-				if len(got.Answers) != 0 {
-					t.Fatalf("answers = %+v", got.Answers)
-				}
-				return
-			}
-			if len(got.Answers) != 1 {
-				t.Fatalf("answers = %+v", got.Answers)
-			}
-			a := got.Answers[0]
-			if a.Name != "example.test." || a.Type != tc.typ || a.TTL != 30*time.Second || hex.EncodeToString(a.Data) != tc.data {
-				t.Fatalf("answer = %+v", a)
-			}
-			raw, qErr := NewQuery(Question{Name: "Example.Test", ID: q.ID, Type: q.Type})
-			query, code, ok := ParseQuery(raw)
-			if qErr != nil || !ok || code != RCodeOK || !bytes.Equal(Reply(query, code, got.Answers), b) {
-				t.Fatalf("response did not encode to the vector: %v, %v, %v", qErr, code, ok)
+			checkVectorAnswer(t, q, got, tc.data)
+			if tc.data != "" {
+				checkVectorEncoding(t, q, got, b)
 			}
 		})
 	}
 }
 
+func checkVectorAnswer(t *testing.T, q dnsx.Question, got dnsx.Response, data string) {
+	t.Helper()
+	if data == "" {
+		if len(got.Answers) != 0 {
+			t.Fatalf("answers = %+v", got.Answers)
+		}
+		return
+	}
+	if len(got.Answers) != 1 {
+		t.Fatalf("answers = %+v", got.Answers)
+	}
+	a := got.Answers[0]
+	if a.Name != "example.test." || a.Type != q.Type || a.TTL != 30*time.Second || hex.EncodeToString(a.Data) != data {
+		t.Fatalf("answer = %+v", a)
+	}
+}
+
+func checkVectorEncoding(t *testing.T, q dnsx.Question, got dnsx.Response, b []byte) {
+	t.Helper()
+
+	raw, qErr := dnsx.NewQuery(dnsx.Question{Name: "Example.Test", ID: q.ID, Type: q.Type})
+	query, code, ok := dnsx.ParseQuery(raw)
+	if qErr != nil || !ok || code != dnsx.RCodeOK || !bytes.Equal(dnsx.Reply(query, code, got.Answers), b) {
+		t.Fatalf("response did not encode to the vector: %v, %v, %v", qErr, code, ok)
+	}
+}
+
 func TestResponseCompressedRData(t *testing.T) {
-	q := Question{Name: vectorName, ID: 7, Type: TypeA}
+	t.Parallel()
+	q := dnsx.Question{Name: vectorName, ID: 7, Type: dnsx.TypeA}
 	b := wireVector(t, "compressed")
-	r, err := ParseResponse(b, q)
+	r, err := dnsx.ParseResponse(b, q)
 	if err != nil {
 		t.Fatal(err)
 	}
 	name := []byte("\x05Alias\x07Example\x04Test\x00")
-	kinds := []Type{TypeNS, TypeCNAME, TypePTR, TypeMX, TypeSRV}
+	kinds := []dnsx.Type{dnsx.TypeNS, dnsx.TypeCNAME, dnsx.TypePTR, dnsx.TypeMX, dnsx.TypeSRV}
 	prefixes := [][]byte{nil, nil, nil, {0, 10}, {0, 1, 0, 2, 1, 187}}
 	if len(r.Answers) != len(kinds) {
 		t.Fatalf("answers = %+v", r.Answers)
@@ -84,15 +105,20 @@ func TestResponseCompressedRData(t *testing.T) {
 			t.Fatalf("answer %d = %+v", i, a)
 		}
 	}
-	raw, err := NewQuery(q)
+	checkCompressedRoundTrip(t, q, r, b)
+}
+
+func checkCompressedRoundTrip(t *testing.T, q dnsx.Question, r dnsx.Response, b []byte) {
+	t.Helper()
+	raw, err := dnsx.NewQuery(q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	query, _, _ := ParseQuery(raw)
-	rewritten := Reply(query, RCodeOK, r.Answers)
+	query, _, _ := dnsx.ParseQuery(raw)
+	rewritten := dnsx.Reply(query, dnsx.RCodeOK, r.Answers)
 	clear(b)
-	round, err := ParseResponse(rewritten, q)
-	if err != nil || !slices.EqualFunc(round.Answers, r.Answers, func(a, b Record) bool {
+	round, err := dnsx.ParseResponse(rewritten, q)
+	if err != nil || !slices.EqualFunc(round.Answers, r.Answers, func(a, b dnsx.Record) bool {
 		return a.Name == b.Name && a.Type == b.Type && a.TTL == b.TTL && bytes.Equal(a.Data, b.Data)
 	}) {
 		t.Fatalf("round trip = %+v, %v", round, err)
@@ -100,30 +126,31 @@ func TestResponseCompressedRData(t *testing.T) {
 }
 
 func TestResponseRejectsInvalidPointersAndMismatches(t *testing.T) {
-	q := Question{Name: vectorName, ID: 7, Type: TypeA}
+	t.Parallel()
+	q := dnsx.Question{Name: vectorName, ID: 7, Type: dnsx.TypeA}
 	b := wireVector(t, "compressed")
-	fail := func(s []byte, question Question) {
+	fail := func(s []byte, question dnsx.Question) {
 		t.Helper()
-		if _, err := ParseResponse(s, question); !errors.Is(err, ErrInvalid) {
+		if _, err := dnsx.ParseResponse(s, question); !errors.Is(err, dnsx.ErrInvalid) {
 			t.Fatalf("invalid response: %v", err)
 		}
 	}
-	for i := range len(b) {
+	for i := range b {
 		fail(b[:i], q)
 	}
-	for _, other := range []Question{
+	for _, other := range []dnsx.Question{
 		{Name: q.Name, ID: q.ID + 1, Type: q.Type},
-		{Name: q.Name, ID: q.ID, Type: TypeAAAA},
+		{Name: q.Name, ID: q.ID, Type: dnsx.TypeAAAA},
 		{Name: "other.test", ID: q.ID, Type: q.Type},
 	} {
 		fail(b, other)
 	}
-	_, questionEnd, _ := unpackDomain(b, HeaderLen, len(b), true)
+	_, questionEnd, _ := dnsx.UnpackDomain(b, dnsx.HeaderLen, len(b), true)
 	owner := questionEnd + 4
 	rdataPointer := owner + 12 + 6
 	for _, target := range []int{rdataPointer, 0x3fff} {
 		bad := slices.Clone(b)
-		binary.BigEndian.PutUint16(bad[rdataPointer:], 0xc000|uint16(target))
+		binary.BigEndian.PutUint16(bad[rdataPointer:], 0xc000|uint16(target&math.MaxUint16))
 		fail(bad, q)
 	}
 	tc := slices.Clone(b)
@@ -135,15 +162,16 @@ func TestResponseRejectsInvalidPointersAndMismatches(t *testing.T) {
 }
 
 func TestLocalZoneRecords(t *testing.T) {
-	r := new(Resolver)
-	if err := r.Update("zone", Zone{Suffix: "example.test", OnLookup: func(q Question) Answer {
-		return Answer{Records: []Record{{Name: q.Name + ".", Type: q.Type, Data: []byte{1, 'x'}}}}
+	t.Parallel()
+	r := new(dnsx.Resolver)
+	if err := r.Update("zone", dnsx.Zone{Suffix: "example.test", OnLookup: func(q dnsx.Question) dnsx.Answer {
+		return dnsx.Answer{Records: []dnsx.Record{{Name: q.Name + ".", Type: q.Type, Data: []byte{1, 'x'}}}}
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, typ := range []Type{TypeTXT, 65280, 41, 251, 252, 255} {
-		q := Question{Name: vectorName, ID: 7, Type: typ}
-		raw, err := NewQuery(q)
+	for _, typ := range []dnsx.Type{dnsx.TypeTXT, 65280, 41, 251, 252, 255} {
+		q := dnsx.Question{Name: vectorName, ID: 7, Type: typ}
+		raw, err := dnsx.NewQuery(q)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,17 +179,22 @@ func TestLocalZoneRecords(t *testing.T) {
 		if !ok {
 			t.Fatalf("query type %v was ignored", typ)
 		}
-		got, err := ParseResponse(reply, q)
+		got, err := dnsx.ParseResponse(reply, q)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if supportedQuestion(typ) {
-			if got.RCode != RCodeOK || len(got.Answers) != 1 || got.Answers[0].Type != typ {
-				t.Fatalf("type %v: %+v", typ, got)
-			}
-		} else if got.RCode != RCodeNotImp || len(got.Answers) != 0 {
-			t.Fatalf("control type %v: %+v", typ, got)
+		checkLocalZoneAnswer(t, typ, got)
+	}
+}
+
+func checkLocalZoneAnswer(t *testing.T, typ dnsx.Type, got dnsx.Response) {
+	t.Helper()
+	if dnsx.SupportedQuestion(typ) {
+		if got.RCode != dnsx.RCodeOK || len(got.Answers) != 1 || got.Answers[0].Type != typ {
+			t.Fatalf("type %v: %+v", typ, got)
 		}
+	} else if got.RCode != dnsx.RCodeNotImp || len(got.Answers) != 0 {
+		t.Fatalf("control type %v: %+v", typ, got)
 	}
 }
 
@@ -172,8 +205,8 @@ func FuzzParseResponse(f *testing.F) {
 		f.Add(b, qtype)
 	}
 	f.Fuzz(func(t *testing.T, b []byte, qtype uint16) {
-		q := Question{Name: vectorName, ID: 7, Type: Type(qtype)}
-		if _, err := ParseResponse(b, q); err != nil && !errors.Is(err, ErrInvalid) {
+		q := dnsx.Question{Name: vectorName, ID: 7, Type: dnsx.Type(qtype)}
+		if _, err := dnsx.ParseResponse(b, q); err != nil && !errors.Is(err, dnsx.ErrInvalid) {
 			t.Fatal(err)
 		}
 	})

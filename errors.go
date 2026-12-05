@@ -9,14 +9,34 @@ import (
 // ErrInvalid identifies invalid configuration.
 var ErrInvalid = errors.New("dnsx: invalid configuration")
 
+var (
+	errRequired          = errors.New("required")
+	errNegative          = errors.New("must be nonnegative")
+	errLoopback          = errors.New("must be loopback")
+	errEmpty             = errors.New("must be nonempty")
+	errDNSName           = errors.New("invalid DNS name")
+	errDNSSuffix         = errors.New("invalid DNS suffix")
+	errLoopbackPrefix    = errors.New("must be an IPv4 loopback prefix with usable addresses")
+	errOutsidePool       = errors.New("address outside usable pool")
+	errInvalidLeaseKey   = errors.New("key must be comparable and equal to itself")
+	errDuplicateAddress  = errors.New("duplicate address")
+	errDuplicateKey      = errors.New("duplicate key")
+	errInvalidKey        = errors.New("must be comparable and equal to itself")
+	errSocketRequired    = errors.New("at least one UDP or TCP socket is required")
+	errSystemPort        = errors.New("system DNS requires port 53")
+	errResolverFileOwned = errors.New("is owned by another process")
+)
+
 // FieldError identifies an invalid configuration field.
 type FieldError struct {
-	Field string
 	Err   error
+	Field string
 }
 
-func (e *FieldError) Error() string        { return "dnsx: " + e.Field + ": " + e.Err.Error() }
-func (e *FieldError) Unwrap() error        { return e.Err }
+func (e *FieldError) Error() string { return "dnsx: " + e.Field + ": " + e.Err.Error() }
+func (e *FieldError) Unwrap() error { return e.Err }
+
+// Is reports whether target is ErrInvalid.
 func (e *FieldError) Is(target error) bool { return target == ErrInvalid }
 
 // ErrClosed reports an operation that requires an open system DNS adapter.
@@ -47,4 +67,5 @@ func (es Errors) Unwrap() []error {
 	return out
 }
 
+// Is reports whether es contains configuration errors and target is ErrInvalid.
 func (es Errors) Is(target error) bool { return len(es) != 0 && target == ErrInvalid }

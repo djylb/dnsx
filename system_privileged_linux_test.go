@@ -1,4 +1,4 @@
-package dnsx
+package dnsx_test
 
 import (
 	"net"
@@ -6,13 +6,16 @@ import (
 	"os"
 	"slices"
 	"testing"
+
+	"github.com/djylb/dnsx"
 )
 
 func TestNativeDummyLifecycle(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("DNSX_PRIVILEGED_CI") != "1" {
 		t.Skip("requires private network namespace")
 	}
-	s := newLinux(t.Name())
+	s := dnsx.NewLinuxTestDriver(t.Name())
 	ctx := t.Context()
 	if err := s.Sweep(ctx); err != nil {
 		t.Fatal(err)
@@ -26,7 +29,7 @@ func TestNativeDummyLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ifc, err := net.InterfaceByName(s.name)
+	ifc, err := net.InterfaceByName(s.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +40,7 @@ func TestNativeDummyLifecycle(t *testing.T) {
 	if err := s.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := net.InterfaceByName(s.name); err == nil {
+	if _, err := net.InterfaceByName(s.Name()); err == nil {
 		t.Fatal("dummy link still exists")
 	}
 }
