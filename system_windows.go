@@ -111,12 +111,14 @@ func runNRPT(ctx context.Context, update nrptUpdate) ([]byte, error) {
 	return out, nil
 }
 
+// policyRules reports whether group policy controls NRPT. The DNS client
+// ignores every local rule while the policy key exists, even with no rules
+// under it.
 func policyRules() bool {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, nrptPolicy, registry.ENUMERATE_SUB_KEYS)
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, nrptPolicy, registry.QUERY_VALUE)
 	if err != nil {
 		return false
 	}
-	defer func() { _ = k.Close() }()
-	names, err := k.ReadSubKeyNames(1)
-	return err == nil && len(names) > 0
+	_ = k.Close()
+	return true
 }

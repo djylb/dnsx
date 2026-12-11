@@ -18,3 +18,5 @@ func NewNRPTTestSystem(instance string, hasPolicy func() bool, run func(context.
 		},
 	}}
 }
+
+func PolicyRules() bool { return policyRules() }
