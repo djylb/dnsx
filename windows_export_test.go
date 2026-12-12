@@ -21,3 +21,7 @@ func NewNRPTTestSystem(instance string, hasPolicy func() bool, run func(context.
 }
 
 func PolicyRules() bool { return policyRules() }
+
+func NRPTSupported(major, minor uint32) error { return nrptSupported(major, minor) }
+
+func ConsoleText(b []byte, cp uint32) string { return consoleText(b, cp) }

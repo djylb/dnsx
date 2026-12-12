@@ -23,6 +23,11 @@ const (
 // ErrUnavailable reports a missing platform DNS facility.
 var ErrUnavailable = errors.New("dnsx: system DNS unavailable")
 
+// ErrUnsupportedOS reports an operating system release without the DNS
+// facility dnsx drives (Windows before 8: no NRPT cmdlets). It wraps
+// ErrUnavailable.
+var ErrUnsupportedOS = fmt.Errorf("%w: unsupported OS release", ErrUnavailable)
+
 // ErrOpen reports an operation that requires a closed system DNS adapter.
 var ErrOpen = errors.New("dnsx: system DNS already open")
 

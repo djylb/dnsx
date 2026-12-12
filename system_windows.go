@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os/exec"
 	"strings"
+	"unicode/utf16"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -27,11 +30,24 @@ type windowsDNS struct {
 }
 
 func newSystemDNS(c SystemConfig) (*System, error) {
+	v := windows.RtlGetVersion()
+	if err := nrptSupported(v.MajorVersion, v.MinorVersion); err != nil {
+		return nil, err
+	}
 	if _, err := exec.LookPath("powershell.exe"); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	tag := instanceTag(c.Instance)
 	return &System{driver: &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT, list: listNRPT}}, nil
+}
+
+// nrptSupported: the NRPT cmdlets (DnsClient module) come with Windows 8
+// and Server 2012 (6.2); on older releases nothing is swept or written.
+func nrptSupported(major, minor uint32) error {
+	if major > 6 || major == 6 && minor >= 2 {
+		return nil
+	}
+	return fmt.Errorf("%w: NRPT (Add-DnsClientNrptRule) needs Windows 8 or later, this is %d.%d", ErrUnsupportedOS, major, minor)
 }
 
 func (w *windowsDNS) sweep(ctx context.Context, reap reapFunc) error {
@@ -59,9 +75,12 @@ Get-DnsClientNrptRule | Where-Object { $_.Comment -cmatch '\Adnsx:[0-9a-f]{10}\z
 `
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("list NRPT rules: %w", err)
+		return nil, fmt.Errorf("list NRPT rules: %s: %w", strings.TrimSpace(consoleText([]byte(stderr.String()), consoleCP())), err)
 	}
 	return strings.Fields(string(out)), nil
 }
@@ -95,7 +114,7 @@ func (w *windowsDNS) update(ctx context.Context, update nrptUpdate) error {
 	defer cancel()
 	out, err := w.run(ctx, update)
 	if err != nil {
-		return fmt.Errorf("NRPT update: %s: %w", strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("NRPT update: %s: %w", strings.TrimSpace(consoleText(out, consoleCP())), err)
 	}
 	return nil
 }
@@ -156,4 +175,49 @@ func policyRules() bool {
 	}
 	_ = k.Close()
 	return true
+}
+
+// Code pages (winnls.h).
+const (
+	cpACP  = 0
+	cpUTF8 = 65001
+)
+
+// consoleCP is the code page PowerShell writes its piped output in: the
+// console's, else (no console, as in a service) the OEM code page.
+func consoleCP() uint32 {
+	if cp, err := windows.GetConsoleOutputCP(); err == nil && cp != 0 {
+		return cp
+	}
+	oem := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetOEMCP")
+	if oem.Find() != nil {
+		return cpACP
+	}
+	cp, _, _ := oem.Call()
+	if cp > math.MaxUint32 {
+		return cpACP
+	}
+	return uint32(cp)
+}
+
+// consoleText decodes b from code page cp (UTF-8 as is); input that is
+// too long or does not decode is returned unchanged.
+func consoleText(b []byte, cp uint32) string {
+	size := len(b)
+	if size == 0 || cp == cpUTF8 {
+		return string(b)
+	}
+	if size > math.MaxInt32 {
+		return string(b)
+	}
+	nb := int32(size)
+	n, err := windows.MultiByteToWideChar(cp, 0, &b[0], nb, nil, 0)
+	if err != nil || n <= 0 {
+		return string(b)
+	}
+	w := make([]uint16, n)
+	if _, err = windows.MultiByteToWideChar(cp, 0, &b[0], nb, &w[0], n); err != nil {
+		return string(b)
+	}
+	return string(utf16.Decode(w))
 }
