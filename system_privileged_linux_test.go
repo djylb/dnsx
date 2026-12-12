@@ -1,6 +1,7 @@
 package dnsx_test
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"os"
@@ -21,7 +22,7 @@ func TestNativeDummyLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := s.Sweep(ctx); err != nil {
+		if err := s.Sweep(context.WithoutCancel(ctx)); err != nil {
 			t.Error(err)
 		}
 	})
