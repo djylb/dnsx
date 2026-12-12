@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,12 +27,12 @@ var ErrUnavailable = errors.New("dnsx: system DNS unavailable")
 var ErrOpen = errors.New("dnsx: system DNS already open")
 
 // SystemDNS installs system resolver rules for one instance. The caller
-// serializes lifecycle operations and holds exclusive ownership of the instance
-// from Sweep through Close. Use a bounded context for each operation.
+// serializes lifecycle operations and uses a bounded context for each one.
 type SystemDNS interface {
-	// Sweep removes this instance's stale registrations. Call it before Open.
+	// Sweep removes stale registrations, including those of other dead
+	// instances. Call it before Open.
 	Sweep(ctx context.Context) error
-	// Open prepares the adapter and returns the address the caller must bind on
+	// Open claims the instance until Close and returns the address to bind on
 	// port 53. The returned address may differ from the supplied loopback.
 	Open(ctx context.Context, addr netip.Addr) (netip.Addr, error)
 	// Install replaces the entire suffix list after the listener is serving.
@@ -67,13 +69,16 @@ type SystemConfig struct {
 	Instance string
 	// AllowResolvconf enables an exclusive, machine-wide DNS registration on
 	// Linux when scoped backends are unavailable. After an unclean shutdown,
-	// run Sweep with the same instance before relying on system DNS.
+	// run Sweep before relying on system DNS.
 	AllowResolvconf bool
 }
 
 // System is the operating system's resolver adapter.
 type System struct {
 	driver  systemDriver
+	tag     string
+	claim   func(string) (func(), error)
+	release func()
 	addr    netip.Addr
 	current []string
 	mu      sync.Mutex
@@ -81,7 +86,7 @@ type System struct {
 
 // systemDriver takes validated, normalized registrations on port 53.
 type systemDriver interface {
-	Sweep(ctx context.Context) error
+	sweep(ctx context.Context, reap reapFunc) error
 	Open(ctx context.Context, addr netip.Addr) (netip.Addr, error)
 	Install(ctx context.Context, suffixes []string) error
 	Close(ctx context.Context) error
@@ -97,11 +102,13 @@ func NewSystemDNS(c SystemConfig) (*System, error) {
 	if c.Instance == "" {
 		return nil, &FieldError{Field: "Instance", Err: errEmpty}
 	}
-	driver, err := newSystemDNS(c)
+	s, err := newSystemDNS(c)
 	if err != nil {
 		return nil, err
 	}
-	return driver, nil
+	s.tag = instanceTag(c.Instance)
+	s.claim = claimTag
+	return s, nil
 }
 
 func instanceTag(instance string) string {
@@ -112,31 +119,74 @@ func tagFromDigest(h [sha256.Size]byte) string {
 	return hex.EncodeToString(h[:5])
 }
 
-// Sweep removes stale registrations while the adapter is closed.
+type reapFunc func(tag string, remove func() error) error
+
+func validTag(tag string) bool {
+	return len(tag) == 10 && strings.Trim(tag, "0123456789abcdef") == ""
+}
+
+// reap keeps the claim through removal so Open cannot race cleanup.
+func (s *System) reap(tag string, remove func() error) error {
+	if !validTag(tag) {
+		return nil
+	}
+	if tag == s.tag {
+		return remove()
+	}
+	release, err := s.claim(tag)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("claim %s: %w", tag, err)
+	}
+	defer release()
+	return remove()
+}
+
+// Sweep removes stale registrations for this and other dead instances.
 func (s *System) Sweep(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.addr.IsValid() {
+	if s.release != nil {
 		return ErrOpen
 	}
-	return wrapSystemError(s.driver.Sweep(ctx))
+	release, err := s.claim(s.tag)
+	if err != nil {
+		return wrapSystemError(fmt.Errorf("claim %s: %w", s.tag, err))
+	}
+	defer release()
+	return wrapSystemError(s.driver.sweep(ctx, s.reap))
 }
 
-// Open prepares the adapter and returns the required bind address.
+// Open claims the instance until Close and returns the required bind address.
+// If another owner holds the claim, the error wraps fs.ErrExist.
 func (s *System) Open(ctx context.Context, addr netip.Addr) (netip.Addr, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.addr.IsValid() {
+	if s.release != nil {
 		return netip.Addr{}, ErrOpen
 	}
 	if !addr.IsLoopback() {
 		return netip.Addr{}, &FieldError{Field: "Address", Err: errLoopback}
 	}
-	a, err := s.driver.Open(ctx, addr)
-	if err == nil {
-		s.addr = a
+	release, err := s.claim(s.tag)
+	if err != nil {
+		return netip.Addr{}, wrapSystemError(fmt.Errorf("claim %s: %w", s.tag, err))
 	}
-	return a, wrapSystemError(err)
+	s.release = release
+	a, err := s.driver.Open(ctx, addr)
+	if err != nil {
+		// Keep ownership if a partial Open still needs a Close retry.
+		cleanupErr := closeSystem(ctx, s.driver)
+		if cleanupErr == nil {
+			s.release()
+			s.release = nil
+		}
+		return netip.Addr{}, wrapSystemError(errors.Join(err, cleanupErr))
+	}
+	s.addr = a
+	return a, nil
 }
 
 // Install replaces the suffix registrations.
@@ -180,9 +230,14 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) error {
 func (s *System) Close(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.release == nil {
+		return nil
+	}
 	if err := s.driver.Close(ctx); err != nil {
 		return wrapSystemError(err)
 	}
+	s.release()
+	s.release = nil
 	s.current = nil
 	s.addr = netip.Addr{}
 	return nil

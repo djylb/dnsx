@@ -13,8 +13,11 @@ callback and a separate handler per connection.
 - `Start` serves existing sockets. `ListenLocal` selects a resolver
   address, handles bind conflicts, and can fall back to loopback.
 - `NewSystemDNS` prepares scoped DNS changes on Linux, macOS, and Windows.
-  Use the system adapter under an exclusive instance lock. Run `Sweep`,
-  then `ListenLocal`, then `Install` once the resolver is serving. If
+  Run `Sweep` before `ListenLocal`, then `Install` once the resolver is
+  serving. `Sweep` removes stale registrations for this instance and
+  other instances whose owners have exited. `Open` holds an exclusive
+  claim until `Close`. A competing `Open` returns an error matching
+  `fs.ErrExist`. The OS releases the claim on process exit. If
   opening the adapter directly, bind the address returned by `Open`.
   System registration requires port 53. Withdraw registration with
   `Close` before shutting down the listener.
@@ -29,11 +32,10 @@ queries outside local zones to the former upstream resolvers. Set
 authoritative for private zones, including negative answers.
 
 With resolvconf, abrupt termination leaves the system resolver pointing
-to the stopped listener. Under the same exclusive instance lock, run
+to the stopped listener. Run
 `NewSystemDNS(SystemConfig{Instance: key, AllowResolvconf: true})` followed
 by `Sweep(ctx)` in the next startup or in a standalone cleanup command.
-Use the same instance key and a bounded context. `Sweep` does not need
-a running DNS listener.
+Use a bounded context. `Sweep` does not need a running DNS listener.
 
 UDP serves up to `MaxInflight` queries concurrently (64 by default).
 When all slots are in use it drops the new datagram, allowing the client

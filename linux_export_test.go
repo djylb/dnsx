@@ -3,6 +3,7 @@
 package dnsx
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 )
@@ -17,6 +18,11 @@ type LinuxTestDriver struct{ *linuxDNS }
 
 func NewLinuxTestDriver(instance string) LinuxTestDriver {
 	return LinuxTestDriver{newLinux(instance)}
+}
+
+func (l LinuxTestDriver) Sweep(ctx context.Context) error {
+	s := System{driver: l.linuxDNS, tag: l.name[2:], claim: claimTag}
+	return s.Sweep(ctx)
 }
 
 func (l LinuxTestDriver) Name() string { return l.name }
@@ -37,4 +43,13 @@ func LinuxBackendName(system *System) string {
 	default:
 		return fmt.Sprintf("%T", system.driver)
 	}
+}
+
+// AbandonSystem drops the process claim without running driver cleanup.
+func AbandonSystem(s *System) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.release()
+	s.release = nil
+	s.addr = netip.Addr{}
 }

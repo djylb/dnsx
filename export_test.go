@@ -1,5 +1,7 @@
 package dnsx
 
+import "strings"
+
 func QueryUDPSize(q Query) uint16 { return q.udpSize }
 
 func UnpackDomain(b []byte, off, end int, compressed bool) ([]byte, int, bool) {
@@ -9,5 +11,5 @@ func UnpackDomain(b []byte, off, end int, compressed bool) ([]byte, int, bool) {
 func SupportedQuestion(t Type) bool { return supportedQuestion(t) }
 
 func NewResolverFilesSystem(dir, mark string) *System {
-	return &System{driver: &resolverFiles{dir: dir, mark: mark}}
+	return &System{driver: newResolverFiles(dir, strings.TrimSuffix(mark, "\n")), claim: func(string) (func(), error) { return func() {}, nil }}
 }

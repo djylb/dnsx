@@ -59,8 +59,9 @@ func TestNativeLinuxBackend(t *testing.T) {
 		checkNativeLinuxLookup(ctx, t, backendResolvconf, "upstream.example.net", public, func(ctx context.Context) *exec.Cmd {
 			return exec.CommandContext(ctx, "getent", "ahostsv4", "upstream.example.net")
 		})
-		// A standalone cleanup can restore the preceding configuration when
-		// the previous adapter never got to Close.
+		// Simulate process exit without withdrawing the registration.
+		dnsx.AbandonSystem(system)
+		opts.Instance += "-recovery"
 		recovery, createErr := dnsx.NewSystemDNS(opts)
 		if createErr != nil {
 			t.Fatal(createErr)

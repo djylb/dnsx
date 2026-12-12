@@ -20,9 +20,11 @@ import (
 )
 
 type linuxDNS struct {
-	remove func() error
-	addr   netip.Addr
-	name   string
+	listLinks  func() ([]dnsLink, error)
+	deleteLink func(int32) error
+	remove     func() error
+	addr       netip.Addr
+	name       string
 }
 
 func newSystemDNS(c SystemConfig) (*System, error) {
@@ -105,10 +107,10 @@ type linuxFallback struct {
 	mu        sync.RWMutex
 }
 
-func (f *linuxFallback) Sweep(ctx context.Context) error {
+func (f *linuxFallback) sweep(ctx context.Context, reap reapFunc) error {
 	errs := make([]error, 0, len(f.available))
 	for _, d := range f.available {
-		errs = append(errs, d.Sweep(ctx))
+		errs = append(errs, d.sweep(ctx, reap))
 	}
 	return errors.Join(errs...)
 }
@@ -177,7 +179,12 @@ func (f *linuxFallback) Forward(ctx context.Context, q []byte) ([]byte, bool) {
 func newLinux(instance string) *linuxDNS {
 	digest := sha256.Sum256([]byte(instance))
 	tag, h := tagFromDigest(digest), digest[5]
-	return &linuxDNS{name: "dx" + tag, addr: netip.AddrFrom4([4]byte{169, 254, 53, 1 + h%254})}
+	return &linuxDNS{
+		listLinks:  listDNSLinks,
+		deleteLink: deleteDNSLink,
+		name:       "dx" + tag,
+		addr:       dnsLinkAddress(1 + h%254),
+	}
 }
 
 // resolvedComm is systemd-resolved's process name as /proc/<pid>/comm
@@ -238,12 +245,27 @@ func processNamespace(root *os.Root, proc, process, name, self string) string {
 	return name + " is not running here"
 }
 
-// Sweep deletes the link a previous run of this instance left.
-func (l *linuxDNS) Sweep(context.Context) error {
-	if err := routedrv.RemoveDummy(l.name); err != nil {
-		return fmt.Errorf("remove dummy link %s: %w", l.name, err)
+func (l *linuxDNS) sweep(ctx context.Context, reap reapFunc) error {
+	links, err := l.listLinks()
+	if err != nil {
+		return fmt.Errorf("list dummy links: %w", err)
 	}
-	return nil
+	var failures []error
+	for _, link := range links {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if !link.owned() {
+			continue
+		}
+		err := reap(strings.TrimPrefix(link.name, "dx"), func() error {
+			return l.deleteLink(link.index)
+		})
+		if err != nil {
+			failures = append(failures, fmt.Errorf("remove dummy link %s: %w", link.name, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // Open creates the link with the resolver address.

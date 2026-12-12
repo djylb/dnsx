@@ -11,8 +11,9 @@ var ErrPolicyOverride = errPolicyOverride
 const NRPTUpdateScript = updateNRPTScript
 
 func NewNRPTTestSystem(instance string, hasPolicy func() bool, run func(context.Context, []string) ([]byte, error)) *System {
-	return &System{driver: &windowsDNS{
-		tag: instanceTag(instance), hasPolicy: hasPolicy,
+	return &System{tag: instanceTag(instance), claim: claimTag, driver: &windowsDNS{
+		list: func(context.Context) ([]string, error) { return []string{instanceTag(instance)}, nil },
+		tag:  instanceTag(instance), hasPolicy: hasPolicy,
 		run: func(ctx context.Context, update nrptUpdate) ([]byte, error) {
 			return run(ctx, update.environ())
 		},

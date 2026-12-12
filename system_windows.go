@@ -19,6 +19,7 @@ var (
 )
 
 type windowsDNS struct {
+	list      func(context.Context) ([]string, error)
 	hasPolicy func() bool
 	run       func(context.Context, nrptUpdate) ([]byte, error)
 	lo        netip.Addr
@@ -30,10 +31,40 @@ func newSystemDNS(c SystemConfig) (*System, error) {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	tag := instanceTag(c.Instance)
-	return &System{driver: &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT}}, nil
+	return &System{driver: &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT, list: listNRPT}}, nil
 }
 
-func (w *windowsDNS) Sweep(ctx context.Context) error { return w.Install(ctx, nil) }
+func (w *windowsDNS) sweep(ctx context.Context, reap reapFunc) error {
+	tags, err := w.list(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, tag := range tags {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if err := reap(tag, func() error { return w.update(ctx, nrptUpdate{tag: tag}) }); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func listNRPT(ctx context.Context) ([]string, error) {
+	const script = `
+$ErrorActionPreference='Stop'
+Get-DnsClientNrptRule | Where-Object { $_.Comment -cmatch '\Adnsx:[0-9a-f]{10}\z' } |
+    ForEach-Object { $_.Comment.Substring(5) } | Sort-Object -Unique
+`
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	if err != nil {
+		return nil, fmt.Errorf("list NRPT rules: %w", err)
+	}
+	return strings.Fields(string(out)), nil
+}
 
 func (w *windowsDNS) Open(_ context.Context, lo netip.Addr) (netip.Addr, error) {
 	w.lo = lo
@@ -56,6 +87,10 @@ func (w *windowsDNS) Install(ctx context.Context, suffixes []string) error {
 		update.names = strings.Join(names, ",")
 		update.server = w.lo.String()
 	}
+	return w.update(ctx, update)
+}
+
+func (w *windowsDNS) update(ctx context.Context, update nrptUpdate) error {
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	out, err := w.run(ctx, update)
@@ -65,7 +100,7 @@ func (w *windowsDNS) Install(ctx context.Context, suffixes []string) error {
 	return nil
 }
 
-func (w *windowsDNS) Close(ctx context.Context) error { return w.Sweep(ctx) }
+func (w *windowsDNS) Close(ctx context.Context) error { return w.Install(ctx, nil) }
 
 type nrptUpdate struct {
 	tag, names, server string
@@ -85,7 +120,7 @@ func (u nrptUpdate) environ() []string {
 const updateNRPTScript = `
 $ErrorActionPreference='Stop'
 $comment='dnsx:'+$env:DNSX_NRPT_TAG
-$owned=@(Get-DnsClientNrptRule | Where-Object Comment -eq $comment)
+$owned=@(Get-DnsClientNrptRule | Where-Object Comment -ceq $comment)
 if ($env:DNSX_NRPT_NAMES) {
     $names=$env:DNSX_NRPT_NAMES.Split(',')
     $server=$env:DNSX_NRPT_SERVER

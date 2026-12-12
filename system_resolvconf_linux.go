@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	resolvConfPath  = "/etc/resolv.conf"
-	upstreamTimeout = 2 * time.Second
+	resolvEntryPrefix = "lo.dnsx"
+	resolvConfPath    = "/etc/resolv.conf"
+	upstreamTimeout   = 2 * time.Second
 )
 
 var (
@@ -30,7 +31,7 @@ var (
 type resolvconfDNS struct {
 	addr     netip.Addr
 	dial     func(context.Context, string, string) (net.Conn, error)
-	path     string
+	run      func(context.Context, io.Reader, ...string) ([]byte, error)
 	entry    string
 	upstream []netip.Addr
 	mu       sync.RWMutex
@@ -42,7 +43,9 @@ func newResolvconf(c SystemConfig, path string) *resolvconfDNS {
 	if d == nil {
 		d = (&net.Dialer{}).DialContext
 	}
-	return &resolvconfDNS{path: path, entry: "lo.dnsx" + tag, dial: d}
+	return &resolvconfDNS{entry: resolvEntryPrefix + tag, dial: d, run: func(ctx context.Context, in io.Reader, args ...string) ([]byte, error) {
+		return command(ctx, in, path, args...)
+	}}
 }
 
 func ownsResolvConf() bool {
@@ -74,8 +77,29 @@ func readNameservers() ([]netip.Addr, error) {
 	return out, nil
 }
 
-func (r *resolvconfDNS) Sweep(ctx context.Context) error {
-	_, err := command(ctx, nil, r.path, "-d", r.entry)
+func (r *resolvconfDNS) sweep(ctx context.Context, reap reapFunc) error {
+	out, err := r.run(ctx, nil, "-i")
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for entry := range strings.FieldsSeq(string(out)) {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		tag, ok := strings.CutPrefix(entry, resolvEntryPrefix)
+		if !ok {
+			continue
+		}
+		if err := reap(tag, func() error { return r.remove(ctx, entry) }); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (r *resolvconfDNS) remove(ctx context.Context, entry string) error {
+	_, err := r.run(ctx, nil, "-d", entry)
 	return err
 }
 
@@ -93,15 +117,15 @@ func (r *resolvconfDNS) Open(_ context.Context, addr netip.Addr) (netip.Addr, er
 
 func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) error {
 	if len(suffixes) == 0 {
-		return r.Sweep(ctx)
+		return r.remove(ctx, r.entry)
 	}
 	// With traditional resolvconf, using the loopback entry suppresses the
 	// later nameservers. Verify that property so private lookups cannot leak.
 	flags := []string{"-a", r.entry}
-	if out, _ := command(ctx, nil, r.path, "--version"); strings.Contains(strings.ToLower(string(out)), "openresolv") {
+	if out, _ := r.run(ctx, nil, "--version"); strings.Contains(strings.ToLower(string(out)), "openresolv") {
 		flags = append([]string{"-x"}, flags...)
 	}
-	if _, err := command(ctx, strings.NewReader("nameserver "+r.addr.String()+"\n"), r.path, flags...); err != nil {
+	if _, err := r.run(ctx, strings.NewReader("nameserver "+r.addr.String()+"\n"), flags...); err != nil {
 		return err
 	}
 	servers, err := readNameservers()
@@ -115,7 +139,7 @@ func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) error {
 }
 
 func (r *resolvconfDNS) Close(ctx context.Context) error {
-	if err := r.Sweep(ctx); err != nil {
+	if err := r.remove(ctx, r.entry); err != nil {
 		return err
 	}
 	r.mu.Lock()
