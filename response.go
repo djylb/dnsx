@@ -143,7 +143,9 @@ func readAdditional(b []byte, off int, count uint16) (int, RCode, error) {
 			seenOPT = true
 			// readRecord represents the raw TTL field in seconds. For OPT,
 			// its high byte supplies the upper eight response-code bits.
-			extended = RCode(uint32(record.TTL/time.Second)>>extendedRCodeShift) << rcodeBits
+			if hi := record.TTL / time.Second >> extendedRCodeShift; hi >= 0 && hi <= 0xff {
+				extended = RCode(hi) << rcodeBits
+			}
 		}
 		off = next
 	}

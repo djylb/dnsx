@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,9 +14,12 @@ import (
 	"github.com/djylb/lifecycle"
 )
 
+const reviewName = "review.test"
+
 // Normal codec round trips must preserve all twelve EDNS response-code bits.
 func TestReviewExtendedRCodeRoundTrip(t *testing.T) {
-	q := Question{Name: "review.test", ID: 7, Type: TypeA}
+	t.Parallel()
+	q := Question{Name: reviewName, ID: 7, Type: TypeA}
 	wire, err := NewQuery(q)
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +31,8 @@ func TestReviewExtendedRCodeRoundTrip(t *testing.T) {
 		t.Fatalf("parse query: code=%v, ok=%v", code, ok)
 	}
 	for _, want := range []uint16{0, 3, 16, 23, 255, 256, 4095} {
-		t.Run(fmt.Sprint(want), func(t *testing.T) {
+		t.Run(strconv.FormatUint(uint64(want), 10), func(t *testing.T) {
+			t.Parallel()
 			response := Reply(x, RCode(want), nil)
 			got, parseErr := ParseResponse(response, q)
 			if parseErr != nil {
@@ -62,6 +67,7 @@ func (*reviewSingleListener) Close() error                { return nil }
 
 // Admission is user code. A panic must unwind the accepted connection's owner.
 func TestReviewTCPAdmissionPanicClosesAcceptedConn(t *testing.T) {
+	t.Parallel()
 	c := new(reviewCloseConn)
 	config := ServerConfig{
 		TCP: &reviewSingleListener{conn: c},
@@ -85,6 +91,7 @@ func TestReviewTCPAdmissionPanicClosesAcceptedConn(t *testing.T) {
 // The public API must also retain the accepted connection's owner when the
 // lifecycle scope catches the callback panic and stops the whole server.
 func TestReviewTCPAdmissionPanicStopsServerAndClosesConn(t *testing.T) {
+	t.Parallel()
 	sc := lifecycle.New(context.Background(), lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
 	c := new(reviewCloseConn)
@@ -109,7 +116,7 @@ func TestReviewTCPAdmissionPanicStopsServerAndClosesConn(t *testing.T) {
 }
 
 func BenchmarkReviewParseResponse(b *testing.B) {
-	q := Question{Name: "review.test", ID: 7, Type: TypeA}
+	q := Question{Name: reviewName, ID: 7, Type: TypeA}
 	wire, err := NewQuery(q)
 	if err != nil {
 		b.Fatal(err)

@@ -300,7 +300,10 @@ type closeCountPacketConn struct {
 
 func (c *closeCountPacketConn) Close() error {
 	c.closes++
-	return c.PacketConn.Close()
+	if err := c.PacketConn.Close(); err != nil {
+		return fmt.Errorf("close packet conn: %w", err)
+	}
+	return nil
 }
 
 type closeCountListener struct {
@@ -310,7 +313,10 @@ type closeCountListener struct {
 
 func (l *closeCountListener) Close() error {
 	l.closes++
-	return l.Listener.Close()
+	if err := l.Listener.Close(); err != nil {
+		return fmt.Errorf("close listener: %w", err)
+	}
+	return nil
 }
 
 func TestStartOwnsSocketsOnValidationFailure(t *testing.T) {
