@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// RCode is a DNS response code.
-type RCode uint8
+// RCode is a DNS response code, including the twelve-bit EDNS extension.
+type RCode uint16
 
 // Response codes.
 const (

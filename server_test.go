@@ -293,6 +293,26 @@ func closeForwarder(ctx context.Context, t *testing.T, r dnsx.Listener, sys *for
 	}
 }
 
+type closeCountPacketConn struct {
+	net.PacketConn
+	closes int
+}
+
+func (c *closeCountPacketConn) Close() error {
+	c.closes++
+	return c.PacketConn.Close()
+}
+
+type closeCountListener struct {
+	net.Listener
+	closes int
+}
+
+func (l *closeCountListener) Close() error {
+	l.closes++
+	return l.Listener.Close()
+}
+
 func TestStartOwnsSocketsOnValidationFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -308,21 +328,20 @@ func TestStartOwnsSocketsOnValidationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
-	_, err = dnsx.Start(dnsx.ServerConfig{UDP: pc, TCP: ln, Idle: -1})
+	udp := &closeCountPacketConn{PacketConn: pc}
+	tcp := &closeCountListener{Listener: ln}
+	_, err = dnsx.Start(dnsx.ServerConfig{UDP: udp, TCP: tcp, Idle: -1})
 	var fields dnsx.Errors
 	if !errors.As(err, &fields) || !errors.Is(err, dnsx.ErrInvalid) || len(fields) != 4 {
 		t.Fatalf("validation: %v", err)
 	}
-	deadline, _ := ctx.Deadline()
-	if err := pc.SetReadDeadline(deadline); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("UDP remained open: %v", err)
+	// Count the ownership cleanup directly: fake networks may allow setting
+	// deadlines even after a socket has been closed.
+	if udp.closes != 1 {
+		t.Fatalf("UDP closed %d times, want once", udp.closes)
 	}
-	tcp, ok := ln.(*net.TCPListener)
-	if !ok {
-		t.Fatalf("unexpected listener %T", ln)
-	}
-	if deadlineErr := tcp.SetDeadline(deadline); !errors.Is(deadlineErr, net.ErrClosed) {
-		t.Fatalf("TCP remained open: %v", deadlineErr)
+	if tcp.closes != 1 {
+		t.Fatalf("TCP closed %d times, want once", tcp.closes)
 	}
 }
 

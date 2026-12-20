@@ -77,13 +77,15 @@ func readResponseRecords(b []byte, off int, questionType Type, r Response) (Resp
 	if err != nil {
 		return Response{}, err
 	}
-	off, err = skipRecords(b, next, binary.BigEndian.Uint16(b[10:]))
+	var extended RCode
+	off, extended, err = readAdditional(b, next, binary.BigEndian.Uint16(b[10:]))
 	if err != nil {
 		return Response{}, err
 	}
 	if off != len(b) {
 		return Response{}, responseError("trailing data")
 	}
+	r.RCode |= extended
 	if r.RCode != RCodeNXDomain && (r.RCode != RCodeOK || slices.ContainsFunc(r.Answers, func(record Record) bool { return record.Type == questionType })) {
 		r.NegTTL = 0
 	}
@@ -126,15 +128,26 @@ func readAuthority(b []byte, off int, count uint16) (time.Duration, int, error) 
 	return negTTL, off, nil
 }
 
-func skipRecords(b []byte, off int, count uint16) (int, error) {
+func readAdditional(b []byte, off int, count uint16) (int, RCode, error) {
+	var extended RCode
+	seenOPT := false
 	for range count {
-		_, _, next, err := readRecord(b, off)
+		record, _, next, err := readRecord(b, off)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
+		}
+		if record.Type == typeOPT {
+			if seenOPT || record.Name != "." {
+				return 0, 0, responseError("invalid OPT record")
+			}
+			seenOPT = true
+			// readRecord represents the raw TTL field in seconds. For OPT,
+			// its high byte supplies the upper eight response-code bits.
+			extended = RCode(uint32(record.TTL/time.Second)>>extendedRCodeShift) << rcodeBits
 		}
 		off = next
 	}
-	return off, nil
+	return off, extended, nil
 }
 
 func responseError(s string) error { return fmt.Errorf("dnsx: response: %s: %w", s, ErrInvalid) }

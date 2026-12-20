@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ const (
 var (
 	errNonexclusiveResolver = errors.New("expected an exclusive resolver in resolv.conf")
 	errUpstreamResponse     = errors.New("invalid upstream DNS response")
+	errNoUpstreamConn       = errors.New("upstream dial returned no connection")
 )
 
 type resolvconfDNS struct {
@@ -179,7 +181,7 @@ func (r *resolvconfDNS) exchange(ctx context.Context, server netip.AddrPort, q [
 }
 
 func (r *resolvconfDNS) query(ctx context.Context, protocol string, server netip.AddrPort, q []byte) ([]byte, error) {
-	c, err := r.dial(ctx, protocol, server.String())
+	c, err := upstreamDialResult(r.dial(ctx, protocol, server.String()))
 	if err != nil {
 		return nil, err
 	}
@@ -206,6 +208,26 @@ func (r *resolvconfDNS) query(ctx context.Context, protocol string, server netip
 		return nil, errUpstreamResponse
 	}
 	return b, nil
+}
+
+// Normalize the extension point before transferring its connection to I/O.
+func upstreamDialResult(c net.Conn, err error) (net.Conn, error) {
+	if c != nil {
+		v := reflect.ValueOf(c)
+		if v.Kind() == reflect.Pointer && v.IsNil() {
+			c = nil
+		}
+	}
+	if err != nil {
+		if c != nil {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	if c == nil {
+		return nil, errNoUpstreamConn
+	}
+	return c, nil
 }
 
 func readForwardReply(c net.Conn, protocol string) ([]byte, error) {

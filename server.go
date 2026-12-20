@@ -240,26 +240,35 @@ func serveTCP(ctx context.Context, sc *lifecycle.Scope, config ServerConfig, for
 		if err != nil {
 			return socketError(ctx, "accept TCP", err)
 		}
-		handler := config.OnQuery
-		switch {
-		case config.OnTCPQuery != nil:
-			handler = config.OnTCPQuery(c)
-		case !fromLocal(c.RemoteAddr(), config.Addr):
-			handler = nil
-		}
-		if handler == nil {
-			_ = c.Close()
-			continue
-		}
-		if sc.Go("dnsx.tcp.conn", func(ctx context.Context) error {
-			stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-			defer stop()
-			serveConn(ctx, config, c, handler, forward)
-			return nil
-		}) != nil {
-			_ = c.Close()
-		}
+		startTCPConn(sc, config, c, forward)
 	}
+}
+
+// The accept loop owns c until its connection worker has been registered.
+// Admission callbacks can panic or exit the goroutine before that handoff.
+func startTCPConn(sc *lifecycle.Scope, config ServerConfig, c net.Conn, forward SystemForwarder) {
+	handed := false
+	defer func() {
+		if !handed {
+			_ = c.Close()
+		}
+	}()
+	handler := config.OnQuery
+	switch {
+	case config.OnTCPQuery != nil:
+		handler = config.OnTCPQuery(c)
+	case !fromLocal(c.RemoteAddr(), config.Addr):
+		handler = nil
+	}
+	if handler == nil {
+		return
+	}
+	handed = sc.Go("dnsx.tcp.conn", func(ctx context.Context) error {
+		stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+		defer stop()
+		serveConn(ctx, config, c, handler, forward)
+		return nil
+	}) == nil
 }
 
 // serveConn answers the length-prefixed queries of one TCP connection.
