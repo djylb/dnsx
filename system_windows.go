@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
@@ -27,6 +28,8 @@ type windowsDNS struct {
 	run       func(context.Context, nrptUpdate) ([]byte, error)
 	lo        netip.Addr
 	tag       string
+	// timeout bounds each NRPT update; zero leaves only the caller's context.
+	timeout time.Duration
 }
 
 func newSystemDNS(c SystemConfig) (*System, error) {
@@ -38,7 +41,7 @@ func newSystemDNS(c SystemConfig) (*System, error) {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	tag := instanceTag(c.Instance)
-	return &System{driver: &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT, list: listNRPT}}, nil
+	return &System{driver: &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT, list: listNRPT, timeout: commandTimeout}}, nil
 }
 
 // nrptSupported: the NRPT cmdlets (DnsClient module) come with Windows 8
@@ -110,8 +113,11 @@ func (w *windowsDNS) Install(ctx context.Context, suffixes []string) error {
 }
 
 func (w *windowsDNS) update(ctx context.Context, update nrptUpdate) error {
-	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
-	defer cancel()
+	if w.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, w.timeout)
+		defer cancel()
+	}
 	out, err := w.run(ctx, update)
 	if err != nil {
 		return fmt.Errorf("NRPT update: %s: %w", strings.TrimSpace(consoleText(out, consoleCP())), err)

@@ -10,6 +10,9 @@ var ErrPolicyOverride = errPolicyOverride
 
 const NRPTUpdateScript = updateNRPTScript
 
+// NewNRPTTestSystem leaves the update unbounded: the PowerShell substitute
+// may start slowly on a loaded host, and the test binary's -timeout still
+// bounds it.
 func NewNRPTTestSystem(instance string, hasPolicy func() bool, run func(context.Context, []string) ([]byte, error)) *System {
 	return &System{tag: instanceTag(instance), claim: claimTag, driver: &windowsDNS{
 		list: func(context.Context) ([]string, error) { return []string{instanceTag(instance)}, nil },
