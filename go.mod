@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/djylb/lifecycle v0.0.0-20261221041745-b9e57f9aa0ab
 	github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1
-	github.com/djylb/tunx v0.0.0-20261221043035-f95b80be9a9f
+	github.com/djylb/tunx v0.0.0-20261221045103-bba907120d05
 	golang.org/x/sys v0.51.0
 )
 
