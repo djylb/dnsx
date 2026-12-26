@@ -3,9 +3,9 @@ module github.com/djylb/dnsx
 go 1.27.3
 
 require (
-	github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1
-	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f
-	github.com/djylb/tunx v0.0.0-20261226024731-9245daa0e062
+	github.com/djylb/lifecycle v0.0.0-20261226214225-b50d6c164721
+	github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86
+	github.com/djylb/tunx v0.0.0-20261226214339-fba54ad63239
 	golang.org/x/sys v0.51.0
 )
 
