@@ -110,11 +110,19 @@ func (s *System) Forward(ctx context.Context, message []byte) ([]byte, error) {
 	if code != RCodeOK {
 		return Reply(x, code, nil), nil
 	}
+	b, err := s.forwardVia(ctx, f, x.Name, message)
+	if errors.Is(err, ErrClosed) {
+		return nil, nil // the registration ended
+	}
+	return b, err
+}
+
+func (s *System) forwardVia(ctx context.Context, f *routeCache, name string, message []byte) ([]byte, error) {
 	snap, err := f.snapshot(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	servers := selectServers(snap.routes, x.Name, f.listener)
+	servers := selectServers(snap.routes, name, f.listener)
 	if len(servers) == 0 {
 		return nil, ErrNoUpstream
 	}
@@ -126,7 +134,7 @@ func (s *System) Forward(ctx context.Context, message []byte) ([]byte, error) {
 	if refreshErr != nil {
 		return nil, refreshErr
 	}
-	updated := selectServers(next.routes, x.Name, f.listener)
+	updated := selectServers(next.routes, name, f.listener)
 	if len(updated) == 0 {
 		return nil, ErrNoUpstream
 	}

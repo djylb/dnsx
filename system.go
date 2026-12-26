@@ -79,9 +79,10 @@ type InstallOptions struct {
 }
 
 // SystemForwarder handles declined queries during global registration.
-// Forward may run concurrently. It returns nil, nil when inactive, and
-// ErrNoUpstream when the original resolver set is empty. ListenLocal
-// translates forwarding errors into SERVFAIL.
+// Forward may run concurrently. It returns nil, nil when inactive, which
+// starts shortly after a registration ends, and ErrNoUpstream when the
+// original resolver set is empty. ListenLocal translates forwarding errors
+// into SERVFAIL.
 type SystemForwarder interface {
 	Forward(ctx context.Context, message []byte) ([]byte, error)
 }
@@ -277,7 +278,7 @@ func (s *System) install(ctx context.Context, want []string) ([]Overlap, error) 
 	}
 	// A query can arrive as soon as the first rule is published.
 	enable := f.enabled(root, want)
-	wasActive := s.active.Load() != nil
+	wasActive := s.active.Load().live()
 	if enable && !wasActive {
 		s.active.Store(s.prepareRoutes(ctx, f))
 	}
@@ -316,12 +317,10 @@ func (s *System) rollback(ctx context.Context, err error) error {
 	return nil
 }
 
-func (s *System) stopForwarding() *routeCache {
-	c := s.active.Swap(nil)
-	if c != nil {
+func (s *System) stopForwarding() {
+	if c := s.active.Load(); c.live() {
 		c.close()
 	}
-	return c
 }
 
 // Close releases registrations and resources, and can be retried on error.
@@ -331,14 +330,11 @@ func (s *System) Close(ctx context.Context) error {
 	if s.release == nil {
 		return nil
 	}
-	c := s.stopForwarding()
+	// The registration may still be live until a later Close succeeds.
 	if err := s.driver.Close(ctx); err != nil {
-		// The registration may still be live until a later Close succeeds.
-		if c != nil {
-			s.active.Store(&routeCache{clock: c.clock, lookup: c.lookup, listener: c.listener, latest: c.latest})
-		}
 		return wrapSystemError(err)
 	}
+	s.stopForwarding()
 	s.release()
 	s.release = nil
 	s.current = nil

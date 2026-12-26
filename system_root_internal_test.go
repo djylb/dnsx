@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djylb/timeshim"
 )
@@ -180,6 +181,11 @@ func TestRootForwarding(t *testing.T) {
 	if _, err = s.Install(ctx, InstallOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	// Queries of the changeover meet the last snapshot, later ones nothing.
+	if _, err = s.Forward(ctx, q); !errors.Is(err, ErrNoUpstream) {
+		t.Fatal(err)
+	}
+	s.active.Load().latest.expires = time.Time{}
 	if b, e := s.Forward(ctx, q); e != nil || b != nil {
 		t.Fatal(b, e)
 	}

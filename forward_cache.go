@@ -81,13 +81,13 @@ func (c *routeCache) snapshot(ctx context.Context, failed *routeSnapshot) (*rout
 		return nil, fmt.Errorf("read upstreams: %w", err)
 	}
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, ErrClosed
-	}
 	current := c.latest
-	if c.reusable(failed) {
+	usable, closed := c.reusable(failed), c.closed
+	if usable || closed {
 		c.mu.Unlock()
+		if !usable {
+			return nil, ErrClosed
+		}
 		return current, nil
 	}
 	if c.pending == nil {
@@ -130,9 +130,23 @@ func (c *routeCache) refresh(ctx context.Context, p *routeRefresh) {
 	close(p.done)
 }
 
+func (c *routeCache) live() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed
+}
+
+// The system may send a few more queries to the listener while it takes
+// up the restored settings. The last snapshot serves them, without probes.
 func (c *routeCache) close() {
 	c.mu.Lock()
 	c.closed = true
+	if c.latest != nil {
+		c.publish(c.latest.routes)
+	}
 	p := c.pending
 	c.mu.Unlock()
 	if p != nil {

@@ -51,7 +51,7 @@ func TestNativeSystemDNS(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	startNativeResolver(ctx, t, tag, suffix, name, addr)
+	startNativeResolver(ctx, t, system, tag, suffix, name, addr)
 	checkNativeSystemRegistration(ctx, t, system, tag, suffix, addr)
 }
 
@@ -75,6 +75,7 @@ func checkNativeSystemRegistration(ctx context.Context, t *testing.T, system *dn
 	}
 	nativeDNSReadback(ctx, t, tag, suffix, addr)
 	nativeLookup(ctx, t, rootName(suffix))
+	verifyNativeUpstream(ctx, t, host)
 	question := dnsx.Question{Name: host, Type: dnsx.TypeA}
 	wire, err := dnsx.NewQuery(question)
 	if err != nil {
@@ -102,7 +103,7 @@ func verifyNativeUpstream(ctx context.Context, t *testing.T, host string) {
 	}
 }
 
-func startNativeResolver(ctx context.Context, t *testing.T, tag, suffix, name string, addr netip.Addr) {
+func startNativeResolver(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix, name string, addr netip.Addr) {
 	t.Helper()
 	ap := netip.AddrPortFrom(addr, 53).String()
 	var lc net.ListenConfig
@@ -133,7 +134,13 @@ func startNativeResolver(ctx context.Context, t *testing.T, tag, suffix, name st
 			t.Fatal(updateErr)
 		}
 	}
-	if _, err := dnsx.Start(dnsx.ServerConfig{Scope: owner, Addr: addr, UDP: pc, TCP: ln, OnQuery: resolver.Handle}); err != nil {
+	if _, err := dnsx.Start(dnsx.ServerConfig{Scope: owner, Addr: addr, UDP: pc, TCP: ln, OnQuery: func(q []byte) ([]byte, bool) {
+		if r, ok := resolver.Handle(q); ok {
+			return r, true
+		}
+		r, err := system.Forward(ctx, q)
+		return r, err == nil && r != nil
+	}}); err != nil {
 		t.Fatal(err)
 	}
 }
