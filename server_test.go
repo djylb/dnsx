@@ -26,7 +26,9 @@ type unavailableSystem struct {
 	closed bool
 }
 
-func (*unavailableSystem) Sweep(context.Context) error { return nil }
+func (*unavailableSystem) SupportsRoot() bool                              { return false }
+func (*unavailableSystem) Forward(context.Context, []byte) ([]byte, error) { return nil, nil }
+func (*unavailableSystem) Sweep(context.Context) error                     { return nil }
 func (*unavailableSystem) Open(context.Context, netip.Addr) (netip.Addr, error) {
 	return netip.Addr{}, dnsx.ErrUnavailable
 }
@@ -185,6 +187,7 @@ type forwardingSystem struct {
 	installed []string
 }
 
+func (*forwardingSystem) SupportsRoot() bool          { return true }
 func (*forwardingSystem) Sweep(context.Context) error { return nil }
 
 func (s *forwardingSystem) Open(context.Context, netip.Addr) (netip.Addr, error) {
@@ -198,21 +201,21 @@ func (s *forwardingSystem) Install(_ context.Context, opts dnsx.InstallOptions) 
 
 func (*forwardingSystem) Close(context.Context) error { return nil }
 
-func (s *forwardingSystem) Forward(ctx context.Context, msg []byte) ([]byte, bool) {
+func (s *forwardingSystem) Forward(ctx context.Context, msg []byte) ([]byte, error) {
 	q, code, ok := dnsx.ParseQuery(msg)
 	if !ok {
-		return nil, false
+		return nil, nil
 	}
 	if q.Name == "slow.test" {
 		close(s.started)
 		select {
 		case <-ctx.Done():
 			close(s.finish)
-			return nil, false
+			return nil, nil
 		case <-s.finish:
 		}
 	}
-	return dnsx.Reply(q, code, nil), true
+	return dnsx.Reply(q, code, nil), nil
 }
 
 func TestListenLocalConcurrentSystemForwarding(t *testing.T) {

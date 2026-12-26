@@ -19,6 +19,7 @@ const resolverMarker = "# dnsx:"
 
 // resolverFiles implements platforms that read per-suffix resolver files.
 type resolverFiles struct {
+	store  *dynamicStore
 	list   func(string) ([]os.DirEntry, error)
 	remove func(string) error
 	addr   netip.Addr
@@ -40,17 +41,24 @@ func makeSystemDir(dir string) error {
 	return nil
 }
 
+func resolverLoopback() netip.Addr { return netip.AddrFrom4([4]byte{127, 0, 0, 1}) }
+
 func (d *resolverFiles) Open(_ context.Context, _ netip.Addr) (netip.Addr, error) {
 	if err := makeSystemDir(d.dir); err != nil {
 		return netip.Addr{}, fmt.Errorf("create resolver directory: %w", err)
 	}
 	// This address is configured by the OS without adding interface aliases.
-	d.addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	d.addr = resolverLoopback()
 	return d.addr, nil
 }
 
 func (d *resolverFiles) Install(ctx context.Context, suffixes []string) ([]Overlap, error) {
+	var root netip.Addr
 	for _, suffix := range suffixes {
+		if suffix == "." && d.store != nil {
+			root = d.addr
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("install resolver files: %w", err)
 		}
@@ -58,6 +66,11 @@ func (d *resolverFiles) Install(ctx context.Context, suffixes []string) ([]Overl
 			return nil, &FieldError{Field: "Suffixes", Err: errDNSSuffix}
 		}
 		if err := d.ensure(suffix); err != nil {
+			return nil, err
+		}
+	}
+	if d.store != nil {
+		if err := d.store.update(ctx, strings.TrimPrefix(d.mark, resolverMarker), root); err != nil {
 			return nil, err
 		}
 	}
@@ -125,11 +138,16 @@ func (d *resolverFiles) marker(name string) (string, error) {
 }
 
 func (d *resolverFiles) sweep(ctx context.Context, reap reapFunc) error {
-	return d.removeExcept(ctx, nil, reap)
+	var err error
+	if d.store != nil {
+		err = d.store.sweep(ctx, reap)
+	}
+	return errors.Join(err, d.removeExcept(ctx, nil, reap))
 }
 
 func (d *resolverFiles) Close(ctx context.Context) error {
-	return d.removeExcept(ctx, nil, nil)
+	_, err := d.Install(ctx, nil)
+	return err
 }
 
 func (d *resolverFiles) removeExcept(ctx context.Context, suffixes []string, reap reapFunc) error {

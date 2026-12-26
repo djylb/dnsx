@@ -7,9 +7,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"slices"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,14 +33,14 @@ func TestNativeLinuxBackend(t *testing.T) {
 	}
 	private := netip.MustParseAddr("192.0.2.10")
 	public := netip.MustParseAddr("192.0.2.20")
-	if backend == backendResolvconf {
+	if backend != "nm" {
 		startTestUpstream(ctx, t, scope, public, listen)
 	}
 	system, opts := nativeLinuxSystem(t, backend)
 	if err := system.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	startNativeLinuxResolver(t, scope, system, private, listen)
+	forwarded := startNativeLinuxResolver(t, scope, system, private, listen)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -49,16 +48,8 @@ func TestNativeLinuxBackend(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if _, err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
-		t.Fatal(err)
-	}
-	checkNativeLinuxLookup(ctx, t, backend, "answer."+suffix, private, func(ctx context.Context) *exec.Cmd {
-		return exec.CommandContext(ctx, "getent", "ahostsv4", "answer."+suffix)
-	})
+	exerciseLinuxRoot(ctx, t, system, backend, public, private, forwarded)
 	if backend == backendResolvconf {
-		checkNativeLinuxLookup(ctx, t, backendResolvconf, "upstream.example.net", public, func(ctx context.Context) *exec.Cmd {
-			return exec.CommandContext(ctx, "getent", "ahostsv4", "upstream.example.net")
-		})
 		// Simulate process exit without withdrawing the registration.
 		dnsx.AbandonSystem(system)
 		opts.Instance += "-recovery"
@@ -72,6 +63,9 @@ func TestNativeLinuxBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkLinuxBackendClosed(t, backend)
+	if backend != "nm" {
+		checkNativeLinuxLookup(ctx, t, "after."+suffix, public)
+	}
 }
 
 func nativeLinuxSystem(t *testing.T, backend string) (*dnsx.System, dnsx.SystemConfig) {
@@ -94,27 +88,42 @@ func nativeLinuxSystem(t *testing.T, backend string) (*dnsx.System, dnsx.SystemC
 	return system, opts
 }
 
+const upstreamName = "upstream.root-" + suffix
+const linuxRootName = "answer.root-" + suffix
 const suffix = "verify.example.com"
 
-func startNativeLinuxResolver(t *testing.T, scope *lifecycle.Scope, system *dnsx.System, private netip.Addr, listen func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error)) {
+func startNativeLinuxResolver(t *testing.T, scope *lifecycle.Scope, system *dnsx.System, private netip.Addr, listen func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error)) *atomic.Bool {
 	t.Helper()
 	var zones dnsx.Resolver
-	if err := zones.Update("test", dnsx.Zone{Suffix: suffix, OnLookup: func(q dnsx.Question) dnsx.Answer {
-		if q.Name == "answer."+suffix {
-			return dnsx.Answer{Records: []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, Data: private.AsSlice()}}}
+	for _, zone := range []string{suffix, linuxRootName} {
+		if err := zones.Update(zone, dnsx.Zone{Suffix: zone, OnLookup: func(q dnsx.Question) dnsx.Answer {
+			if q.Name == "answer."+suffix || q.Name == linuxRootName {
+				return dnsx.Answer{Records: []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, Data: private.AsSlice()}}}
+			}
+			return dnsx.Answer{Code: dnsx.RCodeNXDomain}
+		}}); err != nil {
+			t.Fatal(err)
 		}
-		return dnsx.Answer{Code: dnsx.RCodeNXDomain}
-	}}); err != nil {
-		t.Fatal(err)
 	}
 	lb, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[netip.Addr]{Instance: t.Name()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{Scope: scope, OnQuery: zones.Handle, Loopbacks: lb, System: system, OnListen: listen})
+	var forwarded atomic.Bool
+	handle := func(wire []byte) ([]byte, bool) {
+		answer, ok := zones.Handle(wire)
+		if !ok {
+			if q, _, _ := dnsx.ParseQuery(wire); q.Name == upstreamName {
+				forwarded.Store(true)
+			}
+		}
+		return answer, ok
+	}
+	result, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{Scope: scope, OnQuery: handle, Loopbacks: lb, System: system, OnListen: listen})
 	if err != nil || result.System == nil {
 		t.Fatalf("listen: %v / %v", err, result.SystemError)
 	}
+	return &forwarded
 }
 
 func checkLinuxBackendClosed(t *testing.T, backend string) {
@@ -149,25 +158,14 @@ func startTestUpstream(ctx context.Context, t *testing.T, scope *lifecycle.Scope
 	}
 }
 
-func checkNativeLinuxLookup(ctx context.Context, t *testing.T, backend, name string, expected netip.Addr, query func(context.Context) *exec.Cmd) {
+func checkNativeLinuxLookup(ctx context.Context, t *testing.T, name string, expected netip.Addr) {
 	t.Helper()
 	queryCtx, stop := context.WithTimeout(ctx, 4*time.Second)
 	defer stop()
-	for {
-		cmd := query(queryCtx)
-		out, err := cmd.CombinedOutput()
-		if err == nil && slices.Contains(strings.Fields(string(out)), expected.String()) {
-			break
-		}
-		// NetworkManager starts its DNS process asynchronously after
-		// applying its connection. Query the real resolver until ready.
-		if backend != "nm" || queryCtx.Err() != nil {
-			config, readErr := os.ReadFile("/etc/resolv.conf")
-			t.Fatalf("system lookup %s: %s (%v), resolv.conf: %s (%v)", name, out, err, config, readErr)
-		}
+	out, err := net.DefaultResolver.LookupNetIP(queryCtx, "ip4", name)
+	if err != nil || !slices.ContainsFunc(out, func(a netip.Addr) bool { return a.Unmap() == expected }) {
+		t.Fatalf("system lookup %s: %v (%v)", name, out, err)
 	}
-
-	t.Logf("getent %s = %s", name, expected)
 }
 
 func checkResolvconfRecovery(ctx context.Context, t *testing.T, cleanup *dnsx.System, public netip.Addr) {
@@ -175,7 +173,31 @@ func checkResolvconfRecovery(ctx context.Context, t *testing.T, cleanup *dnsx.Sy
 	if err := cleanup.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	checkNativeLinuxLookup(ctx, t, backendResolvconf, "recovered.example.net", public, func(ctx context.Context) *exec.Cmd {
-		return exec.CommandContext(ctx, "getent", "ahostsv4", "recovered.example.net")
-	})
+	checkNativeLinuxLookup(ctx, t, "recovered.example.net", public)
+}
+
+func exerciseLinuxRoot(ctx context.Context, t *testing.T, system *dnsx.System, backend string, public, private netip.Addr, forwarded *atomic.Bool) {
+	t.Helper()
+	if backend != "nm" {
+		checkNativeLinuxLookup(ctx, t, "before."+suffix, public)
+	}
+	want := []string{suffix}
+	if system.SupportsRoot() {
+		want = append(want, ".")
+	} else if backend != backendResolvconf {
+		t.Fatal("root unsupported")
+	}
+	if _, err := system.Install(ctx, dnsx.InstallOptions{Suffixes: want}); err != nil {
+		t.Fatal(err)
+	}
+	checkNativeLinuxLookup(ctx, t, "answer."+suffix, private)
+	if system.SupportsRoot() {
+		checkNativeLinuxLookup(ctx, t, linuxRootName, private)
+	}
+	if backend != "nm" {
+		checkNativeLinuxLookup(ctx, t, upstreamName, public)
+		if !forwarded.Load() {
+			t.Fatal("lookup bypassed listener")
+		}
+	}
 }

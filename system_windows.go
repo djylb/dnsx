@@ -23,6 +23,7 @@ var (
 )
 
 type windowsDNS struct {
+	lookup    func(context.Context) ([]dnsRoute, error)
 	list      func(context.Context) ([]string, error)
 	hasPolicy func() bool
 	run       func(context.Context, nrptUpdate) ([]byte, error)
@@ -41,7 +42,7 @@ func newSystemDNS(c SystemConfig) (*System, error) {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	tag := instanceTag(c.Instance)
-	return &System{driver: &windowsDNS{tag: tag, hasPolicy: policyRules, run: runNRPT, list: listNRPT, timeout: commandTimeout}}, nil
+	return &System{driver: &windowsDNS{lookup: adapterRoutes, tag: tag, hasPolicy: policyRules, run: runNRPT, list: listNRPT, timeout: commandTimeout}}, nil
 }
 
 // nrptSupported: the NRPT cmdlets (DnsClient module) come with Windows 8
@@ -104,6 +105,10 @@ func (w *windowsDNS) Install(ctx context.Context, suffixes []string) ([]Overlap,
 	if len(suffixes) > 0 {
 		names := make([]string, 0, len(suffixes))
 		for _, suffix := range suffixes {
+			if suffix == "." {
+				names = append(names, suffix)
+				continue
+			}
 			if !validName(suffix) {
 				return nil, errNRPTNamespace
 			}
@@ -119,6 +124,13 @@ func (w *windowsDNS) Install(ctx context.Context, suffixes []string) ([]Overlap,
 	return nrptOverlaps(consoleText(out, consoleCP()), suffixes), nil
 }
 
+func nrptDomain(raw string) string {
+	if raw == "." {
+		return raw
+	}
+	return normalize(strings.TrimPrefix(raw, "."))
+}
+
 func nrptOverlaps(text string, suffixes []string) []Overlap {
 	var report []Overlap
 	for row := range strings.SplitSeq(text, "\n") {
@@ -126,12 +138,12 @@ func nrptOverlaps(text string, suffixes []string) []Overlap {
 		if !ok || name == "" {
 			continue
 		}
-		domain := normalize(strings.TrimPrefix(raw, "."))
-		if !validName(domain) {
+		domain := nrptDomain(raw)
+		if domain != "." && !validName(domain) {
 			continue
 		}
 		for _, suffix := range suffixes {
-			if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
+			if suffix == "." || domain == suffix || strings.HasSuffix(domain, "."+suffix) {
 				report = append(report, Overlap{Suffix: suffix, Other: name, Domain: domain})
 			}
 		}

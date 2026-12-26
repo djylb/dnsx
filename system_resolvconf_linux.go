@@ -2,50 +2,39 @@ package dnsx
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"math"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
-	"sync"
-	"time"
 )
 
 const (
 	resolvEntryPrefix = "lo.dnsx"
 	resolvConfPath    = "/etc/resolv.conf"
-	upstreamTimeout   = 2 * time.Second
 )
 
 var (
 	errNonexclusiveResolver = errors.New("expected an exclusive resolver in resolv.conf")
-	errUpstreamResponse     = errors.New("invalid upstream DNS response")
-	errNoUpstreamConn       = errors.New("upstream dial returned no connection")
+	errEntryInUse           = errors.New("resolvconf entry already in use")
 )
 
 type resolvconfDNS struct {
-	addr     netip.Addr
-	dial     func(context.Context, string, string) (net.Conn, error)
-	run      func(context.Context, io.Reader, ...string) ([]byte, error)
-	entry    string
-	upstream []netip.Addr
-	mu       sync.RWMutex
+	addr       netip.Addr
+	read       func() ([]netip.Addr, error)
+	run        func(context.Context, io.Reader, ...string) ([]byte, error)
+	entry      string
+	pending    intents
+	exclusive  bool
+	registered bool
 }
 
 func newResolvconf(c SystemConfig, path string) *resolvconfDNS {
 	tag := instanceTag(c.Instance)
-	d := c.OnDial
-	if d == nil {
-		d = (&net.Dialer{}).DialContext
-	}
-	return &resolvconfDNS{entry: resolvEntryPrefix + tag, dial: d, run: func(ctx context.Context, in io.Reader, args ...string) ([]byte, error) {
+	return &resolvconfDNS{pending: "/var/lib/dnsx/resolvconf", entry: resolvEntryPrefix + tag, read: readNameservers, run: func(ctx context.Context, in io.Reader, args ...string) ([]byte, error) {
 		return command(ctx, in, path, args...)
 	}}
 }
@@ -67,8 +56,12 @@ func readNameservers() ([]netip.Addr, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read resolv.conf: %w", err)
 	}
+	return nameservers(string(b)), nil
+}
+
+func nameservers(b string) []netip.Addr {
 	var out []netip.Addr
-	for line := range strings.SplitSeq(string(b), "\n") {
+	for line := range strings.SplitSeq(b, "\n") {
 		parts := strings.Fields(line)
 		if len(parts) > 1 && parts[0] == "nameserver" {
 			if a, err := netip.ParseAddr(parts[1]); err == nil {
@@ -76,61 +69,120 @@ func readNameservers() ([]netip.Addr, error) {
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
 func (r *resolvconfDNS) sweep(ctx context.Context, reap reapFunc) error {
-	out, err := r.run(ctx, nil, "-i")
+	// The tool can lose its volatile entries on reboot or be interrupted
+	// after deleting one but before regenerating resolv.conf.
+	return r.pending.sweep(reap, func(tag, addr string) error {
+		return r.remove(ctx, resolvEntryPrefix+tag, addr)
+	})
+}
+
+func (r *resolvconfDNS) entries(ctx context.Context) ([]string, error) {
+	data, err := r.run(ctx, nil, "-i")
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(data)), nil
+}
+
+func (r *resolvconfDNS) remove(ctx context.Context, entry, addr string) error {
+	entries, err := r.entries(ctx)
 	if err != nil {
 		return err
 	}
-	var failures []error
-	for entry := range strings.FieldsSeq(string(out)) {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(append(failures, err)...)
-		}
-		tag, ok := strings.CutPrefix(entry, resolvEntryPrefix)
-		if !ok {
-			continue
-		}
-		if err := reap(tag, func() error { return r.remove(ctx, entry) }); err != nil {
-			failures = append(failures, err)
-		}
+	if !slices.Contains(entries, entry) {
+		_, err = r.run(ctx, nil, "-u")
+		return err
 	}
-	return errors.Join(failures...)
-}
-
-func (r *resolvconfDNS) remove(ctx context.Context, entry string) error {
-	_, err := r.run(ctx, nil, "-d", entry)
+	// An administrator can replace the entry while we are running.
+	data, err := r.run(ctx, nil, "-l", entry)
+	if err != nil {
+		return err
+	}
+	servers := nameservers(string(data))
+	if len(servers) != 1 || servers[0].String() != addr {
+		return nil
+	}
+	_, err = r.run(ctx, nil, "-d", entry)
 	return err
 }
 
-func (r *resolvconfDNS) Open(_ context.Context, addr netip.Addr) (netip.Addr, error) {
-	up, err := readNameservers()
-	if err != nil {
-		return netip.Addr{}, err
+func (r *resolvconfDNS) prepare(ctx context.Context) error {
+	if r.registered {
+		return nil
 	}
-	r.mu.Lock()
-	r.upstream = slices.DeleteFunc(up, func(x netip.Addr) bool { return x == addr || x.IsUnspecified() })
-	r.mu.Unlock()
-	r.addr = addr
-	return addr, nil
+	entries, err := r.entries(ctx)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(entries, r.entry) {
+		return errEntryInUse
+	}
+	if err = r.pending.begin(strings.TrimPrefix(r.entry, resolvEntryPrefix), r.addr.String()); err != nil {
+		return err
+	}
+	r.registered = true
+	return nil
+}
+
+func (r *resolvconfDNS) Open(ctx context.Context, addr netip.Addr) (netip.Addr, error) {
+	help, err := r.run(ctx, nil, "-h")
+	r.exclusive = err == nil && slices.Contains(strings.Fields(string(help)), "-x")
+	if ctx.Err() != nil {
+		return netip.Addr{}, fmt.Errorf("probe resolvconf: %w", ctx.Err())
+	}
+	r.addr = addr.Unmap().WithZone("")
+	return r.addr, nil
+}
+
+func (r *resolvconfDNS) forwarding() forwarding {
+	return forwarding{root: r.exclusive, global: true, lookup: r.routes}
+}
+
+func (r *resolvconfDNS) routes(ctx context.Context) ([]dnsRoute, error) {
+	data, err := r.run(ctx, nil, "-l")
+	if err != nil {
+		return nil, err
+	}
+	var routes []dnsRoute
+	for section := range strings.SplitSeq(string(data), "# resolv.conf from ") {
+		key, body, ok := strings.Cut(section, "\n")
+		if !ok || key == r.entry {
+			continue
+		}
+		link, _, _ := strings.Cut(key, ":")
+		if i := strings.LastIndexByte(link, '.'); i >= 0 {
+			link = link[:i]
+		}
+		route := dnsRoute{defaultRoute: true}
+		for _, a := range nameservers(body) {
+			route.servers = append(route.servers, upstream{link: link, addr: netip.AddrPortFrom(a, dnsPort)})
+		}
+		routes = append(routes, route)
+	}
+	return routes, nil
 }
 
 func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) ([]Overlap, error) {
 	if len(suffixes) == 0 {
-		return nil, r.remove(ctx, r.entry)
+		return nil, r.Close(ctx)
 	}
 	// With traditional resolvconf, using the loopback entry suppresses the
 	// later nameservers. Verify that property so private lookups cannot leak.
 	flags := []string{"-a", r.entry}
-	if out, _ := r.run(ctx, nil, "--version"); strings.Contains(strings.ToLower(string(out)), "openresolv") {
+	if r.exclusive {
 		flags = append([]string{"-x"}, flags...)
+	}
+	if err := r.prepare(ctx); err != nil {
+		return nil, &systemInstallUnchangedError{err}
 	}
 	if _, err := r.run(ctx, strings.NewReader("nameserver "+r.addr.String()+"\n"), flags...); err != nil {
 		return nil, err
 	}
-	servers, err := readNameservers()
+	servers, err := r.read()
 	if err != nil {
 		return nil, err
 	}
@@ -141,112 +193,15 @@ func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) ([]Overl
 }
 
 func (r *resolvconfDNS) Close(ctx context.Context) error {
-	if err := r.remove(ctx, r.entry); err != nil {
+	if !r.registered {
+		return nil
+	}
+	if err := r.remove(ctx, r.entry, r.addr.String()); err != nil {
 		return err
 	}
-	r.mu.Lock()
-	r.upstream = nil
-	r.mu.Unlock()
+	if err := r.pending.done(strings.TrimPrefix(r.entry, resolvEntryPrefix), r.addr.String()); err != nil {
+		return err
+	}
+	r.registered = false
 	return nil
-}
-
-func (r *resolvconfDNS) Forward(ctx context.Context, q []byte) ([]byte, bool) {
-	x, code, ok := ParseQuery(q)
-	if !ok {
-		return nil, false
-	}
-	if code != RCodeOK {
-		return Reply(x, code, nil), true
-	}
-	r.mu.RLock()
-	upstream := r.upstream
-	r.mu.RUnlock()
-	for _, server := range upstream {
-		try, cancel := context.WithTimeout(ctx, upstreamTimeout)
-		b, err := r.exchange(try, netip.AddrPortFrom(server, dnsPort), q)
-		cancel()
-		if err == nil {
-			return b, true
-		}
-	}
-	return Reply(x, RCodeServFail, nil), true
-}
-
-func (r *resolvconfDNS) exchange(ctx context.Context, server netip.AddrPort, q []byte) ([]byte, error) {
-	b, err := r.query(ctx, "udp", server, q)
-	if err == nil && b[2]&2 != 0 {
-		return r.query(ctx, "tcp", server, q)
-	}
-	return b, err
-}
-
-func (r *resolvconfDNS) query(ctx context.Context, protocol string, server netip.AddrPort, q []byte) ([]byte, error) {
-	c, err := upstreamDialResult(r.dial(ctx, protocol, server.String()))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = c.Close() }()
-	deadline, _ := ctx.Deadline()
-	if deadlineErr := c.SetDeadline(deadline); deadlineErr != nil {
-		return nil, fmt.Errorf("set upstream deadline: %w", deadlineErr)
-	}
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	defer stop()
-	if protocol == "tcp" {
-		framed := binary.BigEndian.AppendUint16(nil, uint16(len(q)&math.MaxUint16))
-		if _, writeErr := c.Write(append(framed, q...)); writeErr != nil {
-			return nil, fmt.Errorf("send upstream query: %w", writeErr)
-		}
-	} else if _, writeErr := c.Write(q); writeErr != nil {
-		return nil, fmt.Errorf("send upstream query: %w", writeErr)
-	}
-	b, err := readForwardReply(c, protocol)
-	if err != nil {
-		return nil, err
-	}
-	if len(b) < HeaderLen || b[2]&0x80 == 0 || string(b[:2]) != string(q[:2]) {
-		return nil, errUpstreamResponse
-	}
-	return b, nil
-}
-
-// Normalize the extension point before transferring its connection to I/O.
-func upstreamDialResult(c net.Conn, err error) (net.Conn, error) {
-	if c != nil {
-		v := reflect.ValueOf(c)
-		if v.Kind() == reflect.Pointer && v.IsNil() {
-			c = nil
-		}
-	}
-	if err != nil {
-		if c != nil {
-			_ = c.Close()
-		}
-		return nil, err
-	}
-	if c == nil {
-		return nil, errNoUpstreamConn
-	}
-	return c, nil
-}
-
-func readForwardReply(c net.Conn, protocol string) ([]byte, error) {
-	if protocol == "tcp" {
-		var size [2]byte
-		if _, err := io.ReadFull(c, size[:]); err != nil {
-			return nil, fmt.Errorf("read upstream frame size: %w", err)
-		}
-		b := make([]byte, binary.BigEndian.Uint16(size[:]))
-		_, err := io.ReadFull(c, b)
-		if err != nil {
-			return b, fmt.Errorf("read upstream frame: %w", err)
-		}
-		return b, nil
-	}
-	buf := make([]byte, math.MaxUint16)
-	n, err := c.Read(buf)
-	if err != nil {
-		return buf[:n], fmt.Errorf("read upstream datagram: %w", err)
-	}
-	return buf[:n], nil
 }

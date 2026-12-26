@@ -26,10 +26,15 @@ func nativeDNSReadback(ctx context.Context, t *testing.T, instance, suffix strin
 	if !addr.IsValid() {
 		return
 	}
-	cmd = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+	nativeLookup(ctx, t, "answer."+suffix)
+}
+
+func nativeLookup(ctx context.Context, t *testing.T, name string) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
 		"$ErrorActionPreference='Stop'; [System.Net.Dns]::GetHostAddresses($env:DNSX_TEST_HOST) | ForEach-Object { $_.IPAddressToString }")
-	cmd.Env = append(cmd.Environ(), "DNSX_TEST_HOST=answer."+suffix)
-	out, err = cmd.CombinedOutput()
+	cmd.Env = append(cmd.Environ(), "DNSX_TEST_HOST="+name)
+	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "192.0.2.123") {
 		t.Fatalf("native DNS query: %s (%v)", out, err)
 	}

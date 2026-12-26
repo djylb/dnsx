@@ -9,7 +9,14 @@ fi
 mkdir -p "$work"
 mount -t tmpfs -o mode=755 tmpfs /run
 mkdir -p /run/dbus /run/systemd/resolve
+mount -t sysfs sysfs /sys
 ip link set lo up
+if [ "$kind" != nm ]; then
+    ip link add smoke-dummy type dummy
+    ip addr add 192.0.2.253/32 dev smoke-dummy
+    ip link set smoke-dummy up
+    upstream=$(ip -4 -o addr show lo | awk 'NR==1 {split($4,a,"/");print a[1]}')
+fi
 dbus_pid=''
 daemon_pid=''
 cleanup() {
@@ -19,11 +26,20 @@ cleanup() {
 trap cleanup EXIT
 case "$kind" in
     resolved)
+        mkdir -p /run/systemd/resolved.conf.d
+        printf '[Resolve]\nDNS=%s\nFallbackDNS=\n' "$upstream" >/run/systemd/resolved.conf.d/dnsx.conf
+        if [ ! -L /etc/resolv.conf ]; then
+            touch "$work/resolv.conf"
+            mount --bind "$work/resolv.conf" /etc/resolv.conf
+        fi
         chown systemd-resolve:systemd-resolve /run/systemd/resolve
         dbus-daemon --system --nofork --nopidfile >"$work/dbus.log" 2>&1 & dbus_pid=$!
         while [ ! -S /run/dbus/system_bus_socket ]; do kill -0 "$dbus_pid"; done
         /usr/lib/systemd/systemd-resolved >"$work/resolved.log" 2>&1 & daemon_pid=$!
         while ! resolvectl status >/dev/null 2>&1; do kill -0 "$daemon_pid"; done
+        if [ ! /etc/resolv.conf -ef /run/systemd/resolve/stub-resolv.conf ]; then
+            mount --bind /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+        fi
         ;;
     nm)
         root=${DNSX_NM_ROOT:?NetworkManager package root required}
@@ -60,12 +76,9 @@ CONF
         mkdir -p /run/resolvconf
         touch /run/resolvconf/enable-updates
         ln -s /run/resolvconf/resolv.conf /run/systemd/resolve/stub-resolv.conf
-        printf 'nameserver 127.0.0.1\n' | resolvconf -a eth0.baseline
-        ip link add smoke-dummy type dummy
-        ip addr add 192.0.2.253/32 dev smoke-dummy
-        ip link set smoke-dummy up
+        printf 'nameserver %s\n' "$upstream" | resolvconf -a lo.baseline
         ;;
     *) printf "unknown backend %s\n" "$kind" >&2; exit 2 ;;
 esac
 cat /etc/resolv.conf
-DNSX_LINUX_BACKEND=$kind "${DNSX_TEST_BINARY:?test binary required}" -test.v -test.run '^TestNativeLinuxBackend$' -test.timeout=28s
+GODEBUG=netdns=cgo DNSX_LINUX_BACKEND=$kind "${DNSX_TEST_BINARY:?test binary required}" -test.v -test.run '^TestNativeLinuxBackend$' -test.timeout=28s

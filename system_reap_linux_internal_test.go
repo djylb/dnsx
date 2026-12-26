@@ -43,6 +43,7 @@ func TestResolvedReap(t *testing.T) {
 	claims := fakeClaims{liveTag: true}
 	d := newLinux("test")
 	d.name = "dx" + ownTag
+	d.pending = intents(t.TempDir())
 	ip := netip.MustParseAddr("169.254.53.60")
 	local := netip.MustParseAddr("fe80::1")
 	valid := []netip.Addr{ip, local}
@@ -77,7 +78,7 @@ func TestResolvedReap(t *testing.T) {
 		return nil
 	}
 	claims.sweep(t, d)
-	if !slices.Equal(removed, []int32{1, 2, 4}) {
+	if !slices.Equal(removed, []int32{2}) {
 		t.Fatalf("removed links = %v", removed)
 	}
 }
@@ -87,11 +88,22 @@ func TestResolvconfReap(t *testing.T) {
 	claims := fakeClaims{liveTag: true}
 	d := newResolvconf(SystemConfig{}, "")
 	d.entry = resolvEntryPrefix + ownTag
+	d.pending = intents(t.TempDir())
+	for _, tag := range []string{ownTag, deadTag, liveTag} {
+		if err := d.pending.begin(tag, netip.IPv6Loopback().String()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var removed []string
 	d.run = func(_ context.Context, _ io.Reader, args ...string) ([]byte, error) {
 		switch args[0] {
 		case "-i":
 			return []byte("lo.dnsx" + ownTag + " lo.dnsx" + deadTag + "\nlo.dnsx" + liveTag + " eth0.dhcp lo.dnsx123 lo.dnsx" + deadTag + ".bak"), nil
+		case "-l":
+			if args[1] == resolvEntryPrefix+deadTag {
+				return []byte("nameserver " + dnsLinkAddress(1).String()), nil
+			}
+			return []byte("nameserver " + netip.IPv6Loopback().String()), nil
 		case "-d":
 			if !claims[strings.TrimPrefix(args[1], resolvEntryPrefix)] {
 				t.Fatalf("removing %v without claim", args)
@@ -103,8 +115,19 @@ func TestResolvconfReap(t *testing.T) {
 		return nil, nil
 	}
 	claims.sweep(t, d)
-	if !slices.Equal(removed, []string{"lo.dnsx" + ownTag, "lo.dnsx" + deadTag}) {
+	if !slices.Equal(removed, []string{"lo.dnsx" + ownTag}) {
 		t.Fatalf("removed entries = %v", removed)
+	}
+}
+
+const deadProfile = "dead"
+
+func recordProfiles(t *testing.T, d *networkManagerDNS) {
+	t.Helper()
+	for id, tag := range map[string]string{"own": ownTag, deadProfile: deadTag, "live": liveTag, "mismatch": deadTag} {
+		if err := d.pending.begin(tag, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -113,32 +136,28 @@ func TestNetworkManagerReap(t *testing.T) {
 	claims := fakeClaims{liveTag: true}
 	d := newNetworkManager("test")
 	d.link = "dx" + ownTag
+	d.pending = intents(t.TempDir())
+	recordProfiles(t, d)
 	var removed []string
 	d.run = func(_ context.Context, args ...string) ([]byte, error) {
 		last := args[len(args)-1]
 		switch strings.Join(args[:2], " ") {
-		case "-t -f":
-			return []byte(strings.Join([]string{
-				"dx" + ownTag + ":dummy:own",
-				"dx" + deadTag + ":dummy:dead",
-				"dx" + liveTag + ":dummy:live",
-				"dx" + deadTag + ":dummy:mismatch",
-				"dx" + deadTag + ":ethernet:foreign",
-				"dummy0:dummy:manual",
-			}, "\n")), nil
 		case "-g connection.id,connection.type,connection.interface-name":
 			profiles := map[string]string{
-				"own":      "dx" + ownTag + "\ndummy\ndx" + ownTag + "\n",
-				"dead":     "dx" + deadTag + "\ndummy\ndx" + deadTag + "\n",
-				"mismatch": "dx" + deadTag + "\ndummy\ndummy0\n",
+				"own":       "dx" + ownTag + "\ndummy\ndx" + ownTag + "\n",
+				deadProfile: "dx" + deadTag + "\ndummy\ndx" + deadTag + "\n",
+				"mismatch":  "dx" + deadTag + "\ndummy\ndummy0\n",
 			}
 			if fields, ok := profiles[last]; ok {
 				return []byte(fields), nil
 			}
-		case "-g GENERAL.TYPE":
-			return []byte("dummy\n"), nil
+		case "-g GENERAL.TYPE,GENERAL.CON-UUID":
+			if last == d.link {
+				return []byte("dummy\nown\n"), nil
+			}
+			return []byte("dummy\nforeign\n"), nil
 		case "connection delete", "device delete":
-			if !claims[ownTag] || last == "dead" && !claims[deadTag] {
+			if !claims[ownTag] || last == deadProfile && !claims[deadTag] {
 				t.Fatalf("removing %v without claim", args)
 			}
 			removed = append(removed, strings.Join(args, " "))
@@ -148,7 +167,7 @@ func TestNetworkManagerReap(t *testing.T) {
 		return nil, nil
 	}
 	claims.sweep(t, d)
-	if !slices.Equal(removed, []string{"connection delete uuid own", "device delete dx" + ownTag, "connection delete uuid dead", "device delete dx" + deadTag}) {
+	if !slices.Equal(removed, []string{"device delete dx" + ownTag, "connection delete uuid own", "connection delete uuid dead"}) {
 		t.Fatalf("removed = %v", removed)
 	}
 }

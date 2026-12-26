@@ -22,7 +22,7 @@ type fakeResolved struct {
 
 func (f *fakeResolved) driver(t *testing.T) *linuxDNS {
 	t.Helper()
-	l := &linuxDNS{name: "dx" + ownTag, addr: dnsLinkAddress(1)}
+	l := &linuxDNS{pending: intents(t.TempDir()), name: "dx" + ownTag, addr: dnsLinkAddress(1)}
 	l.listLinks = func() ([]dnsLink, error) { return f.links, f.listErr }
 	l.create = func(name string, addr netip.Prefix) (func() error, error) {
 		if len(f.links) > 0 {
@@ -51,6 +51,9 @@ func (f *fakeResolved) driver(t *testing.T) *linuxDNS {
 }
 
 func (f *fakeResolved) run(_ context.Context, args ...string) ([]byte, error) {
+	if slices.Equal(args, []string{"status"}) {
+		return nil, nil
+	}
 	if slices.Equal(args, []string{"domain"}) {
 		if f.busErr != nil {
 			return nil, f.busErr
@@ -141,7 +144,7 @@ func TestResolvedReadFailure(t *testing.T) {
 	f, s := openResolved(t)
 	f.busErr = io.ErrClosedPipe
 	_, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}})
-	if !errors.Is(err, io.ErrClosedPipe) || f.writes != 4 {
+	if !errors.Is(err, io.ErrClosedPipe) || f.writes != 5 {
 		t.Fatalf("read and rollback %v %+v", err, f)
 	}
 }

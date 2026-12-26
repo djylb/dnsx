@@ -17,6 +17,7 @@ var (
 )
 
 type linuxDNS struct {
+	pending    intents
 	addAddress func(int32, netip.Addr) error
 	create     func(string, netip.Prefix) (func() error, error)
 	run        func(context.Context, ...string) ([]byte, error)
@@ -38,7 +39,7 @@ type dnsLink struct {
 
 func (l dnsLink) owned() bool {
 	tag, ok := strings.CutPrefix(l.name, "dx")
-	if !ok || !validTag(tag) || l.kind != dummyKind || (l.alias != "" && l.alias != dummyAlias(l.name)) {
+	if !ok || !validTag(tag) || l.kind != dummyKind || l.alias != dummyAlias(l.name) {
 		return false
 	}
 	return dnsAddresses(l.addrs)
@@ -51,7 +52,6 @@ func dnsLinkAddress(host byte) netip.Addr {
 func dnsAddresses(addrs []netip.Addr) bool {
 	const poolBits = 24
 	pool := netip.PrefixFrom(dnsLinkAddress(0), poolBits)
-	hasIPv4 := false
 	for _, addr := range addrs {
 		if addr.Is6() && !addr.Is4In6() && addr.IsLinkLocalUnicast() {
 			continue
@@ -59,12 +59,15 @@ func dnsAddresses(addrs []netip.Addr) bool {
 		if !addr.Is4() || !pool.Contains(addr) {
 			return false
 		}
-		hasIPv4 = true
 	}
-	return hasIPv4
+	return true
 }
 
 func (l *linuxDNS) sweep(ctx context.Context, reap reapFunc) error {
+	// A stop inside link creation may precede both the alias and address.
+	if err := l.pending.sweep(reap, l.removePending); err != nil {
+		return err
+	}
 	links, err := l.listLinks()
 	if err != nil {
 		return fmt.Errorf("list dummy links: %w", err)
@@ -87,6 +90,19 @@ func (l *linuxDNS) sweep(ctx context.Context, reap reapFunc) error {
 	return errors.Join(failures...)
 }
 
+func (l *linuxDNS) removePending(tag, id string) error {
+	links, err := l.listLinks()
+	if err != nil {
+		return fmt.Errorf("inspect pending link: %w", err)
+	}
+	for _, link := range links {
+		if link.name == "dx"+tag && link.kind == dummyKind && link.alias == "" && len(link.addrs) == 0 && id == "create" {
+			return l.deleteLink(link.index)
+		}
+	}
+	return nil
+}
+
 // Open creates the link with the resolver address.
 func (l *linuxDNS) Open(ctx context.Context, _ netip.Addr) (netip.Addr, error) {
 	if _, err := l.run(ctx, "domain"); err != nil {
@@ -102,13 +118,26 @@ func (l *linuxDNS) Open(ctx context.Context, _ netip.Addr) (netip.Addr, error) {
 }
 
 func (l *linuxDNS) createLink(ctx context.Context) error {
-	remove, err := l.create(l.name, netip.PrefixFrom(l.addr, ipv4Bits))
+	link, err := l.inspect()
 	if err != nil {
-		return fmt.Errorf("create dummy link %s: %w", l.name, err)
+		return err
+	}
+	if link.index != 0 {
+		return fmt.Errorf("%w: %s", errForeignLink, l.name)
+	}
+	tag := strings.TrimPrefix(l.name, "dx")
+	if err = l.pending.begin(tag, "create"); err != nil {
+		return err
+	}
+	remove, err := l.create(l.name, netip.PrefixFrom(l.addr, ipv4Bits))
+	finishErr := l.pending.done(tag, "create")
+	if err != nil {
+		return errors.Join(fmt.Errorf("create dummy link %s: %w", l.name, err), finishErr)
 	}
 	l.remove = remove
 	l.index = 0
-	link, err := l.inspect()
+	link, err = l.inspect()
+	err = errors.Join(err, finishErr)
 	if err == nil && (link.index == 0 || !slices.Contains(link.addrs, l.addr)) {
 		err = fmt.Errorf("%w: %s", errLinkMissing, l.name)
 	}
@@ -175,7 +204,10 @@ func (l *linuxDNS) Install(ctx context.Context, suffixes []string) ([]Overlap, e
 	if len(suffixes) == 0 {
 		return nil, l.set(ctx, "revert", id)
 	}
-	if err := l.set(ctx, "default-route", id, "false"); err != nil {
+	if err := l.set(ctx, "default-route", id, strconv.FormatBool(slices.Contains(suffixes, "."))); err != nil {
+		return nil, err
+	}
+	if err := l.set(ctx, "dnsovertls", id, "no"); err != nil {
 		return nil, err
 	}
 	if err := l.set(ctx, "dns", id, l.addr.String()); err != nil {
@@ -214,7 +246,7 @@ func (l *linuxDNS) overlaps(out string, want []string) ([]Overlap, error) {
 			continue
 		}
 		for field := range strings.FieldsSeq(domains) {
-			domain := normalize(strings.TrimPrefix(field, "~"))
+			domain := systemDomain(strings.TrimPrefix(field, "~"))
 			if own {
 				owned[domain] = true
 			} else if _, found := slices.BinarySearch(want, domain); found {
@@ -256,4 +288,90 @@ func routingDomains(suffixes []string) []string {
 		doms = append(doms, "~"+s)
 	}
 	return doms
+}
+
+func (l *linuxDNS) forwarding() forwarding {
+	return forwarding{root: true, lookup: l.routes}
+}
+
+func (l *linuxDNS) routes(ctx context.Context) ([]dnsRoute, error) {
+	data, err := l.run(ctx, "status")
+	if err != nil {
+		return nil, err
+	}
+	return resolvedRoutes(string(data), l.name), nil
+}
+
+func resolvedRoutes(status, own string) []dnsRoute {
+	var routes []dnsRoute
+	var fallback dnsRoute
+	for section := range strings.SplitSeq(status, "\n\n") {
+		header, body, _ := strings.Cut(strings.TrimSpace(section), "\n")
+		link := ""
+		if header != "Global" {
+			_, name, ok := strings.Cut(header, " (")
+			link = strings.TrimSuffix(name, ")")
+			if !ok || link == own {
+				continue
+			}
+		}
+		fields := statusFields(body)
+		if scopes := fields["Current Scopes"]; len(scopes) > 0 && !slices.Contains(scopes, "DNS") {
+			continue
+		}
+		route := resolvedRoute(fields, link)
+		if link == "" {
+			fallback = dnsRoute{defaultRoute: true, servers: resolvedServers(fields["Fallback DNS Servers"], link, fields["Protocols"])}
+		}
+		if len(route.servers) > 0 {
+			routes = append(routes, route)
+		}
+	}
+	if len(routes) == 0 {
+		return []dnsRoute{fallback}
+	}
+	return routes
+}
+
+// Wrapped lists continue on an indented row, including IPv6 literals.
+func statusFields(body string) map[string][]string {
+	fields := make(map[string][]string)
+	var key string
+	for line := range strings.SplitSeq(body, "\n") {
+		value := strings.TrimSpace(line)
+		if field, rest, ok := strings.Cut(value, ": "); ok {
+			key, value = field, rest
+		}
+		fields[key] = append(fields[key], strings.Fields(value)...)
+	}
+	return fields
+}
+
+func resolvedServers(values []string, link string, protocols []string) []upstream {
+	opportunistic := slices.Contains(protocols, "DNSOverTLS=opportunistic")
+	encrypted := opportunistic || slices.Contains(protocols, "+DNSOverTLS")
+	var servers []upstream
+	for _, value := range values {
+		host, name, _ := strings.Cut(value, "#")
+		addr, err := netip.ParseAddrPort(host)
+		if err != nil {
+			ip, parseErr := netip.ParseAddr(host)
+			if parseErr != nil {
+				continue
+			}
+			addr = netip.AddrPortFrom(ip, 0)
+		}
+		servers = append(servers, upstream{addr: addr, link: link, serverName: name, encrypted: encrypted, opportunistic: opportunistic})
+	}
+	return servers
+}
+
+func resolvedRoute(fields map[string][]string, link string) dnsRoute {
+	protocols := fields["Protocols"]
+	route := dnsRoute{defaultRoute: link == "" || slices.Contains(protocols, "+DefaultRoute") || slices.Contains(fields["Default Route"], "yes")}
+	for _, domain := range fields["DNS Domain"] {
+		route.domains = append(route.domains, systemDomain(strings.TrimPrefix(domain, "~")))
+	}
+	route.servers = resolvedServers(fields["DNS Servers"], link, protocols)
+	return route
 }

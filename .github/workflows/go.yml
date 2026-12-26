@@ -44,16 +44,18 @@ jobs:
         run: |
           go test -race -c -o "$RUNNER_TEMP/dnsx.test" .
           sudo unshare --net --mount --propagation private env DNSX_PRIVILEGED_CI=1 "$RUNNER_TEMP/dnsx.test" -test.run '^TestNativeDummyLifecycle$' -test.v -test.timeout=60s
+          sudo env DNSX_TEST_BINARY="$RUNNER_TEMP/dnsx.test" bash scripts/native-linux.sh resolved "$RUNNER_TEMP/resolved"
       - name: Run native tests as root
         if: runner.os == 'macOS'
         run: |
           go test -race -c -o "$RUNNER_TEMP/dnsx.test" .
-          sudo env DNSX_PRIVILEGED_CI=1 "$RUNNER_TEMP/dnsx.test" -test.v -test.run '^(TestNativeSystemDNS)$' -test.timeout=90s
+          sudo env DNSX_TEST_URL="$GITHUB_SERVER_URL" DNSX_PRIVILEGED_CI=1 "$RUNNER_TEMP/dnsx.test" -test.v -test.run '^(TestNativeSystemDNS)$' -test.timeout=90s
       - name: Run native tests as administrator
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           DNSX_PRIVILEGED_CI: '1'
+          DNSX_TEST_URL: ${{ github.server_url }}
         run: |
           $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
           $principal = [Security.Principal.WindowsPrincipal]::new($identity)

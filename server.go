@@ -176,7 +176,14 @@ func respond(ctx context.Context, q []byte, h Handler, forward SystemForwarder) 
 		return r
 	}
 	if forward != nil {
-		if r, ok := forward.Forward(ctx, q); ok {
+		r, err := forward.Forward(ctx, q)
+		if err != nil {
+			if x, _, ok := ParseQuery(q); ok {
+				return Reply(x, RCodeServFail, nil)
+			}
+			return nil
+		}
+		if r != nil {
 			return r
 		}
 	}

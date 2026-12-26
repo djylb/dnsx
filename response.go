@@ -36,18 +36,28 @@ func ParseResponse(b []byte, q Question) (Response, error) {
 	if len(b) < HeaderLen || len(b) > math.MaxUint16 {
 		return Response{}, responseError("invalid message length")
 	}
-	id := binary.BigEndian.Uint16(b)
 	flags := binary.BigEndian.Uint16(b[2:])
-	const responseMask = 0xfa00 // QR, opcode, TC
-	if id != q.ID || flags&responseMask != 0x8000 || binary.BigEndian.Uint16(b[4:]) != 1 {
+	if flags&flagTruncated != 0 || !matchesResponseHeader(b, q.ID) {
 		return Response{}, responseError("invalid header, question count or transaction ID")
 	}
 	next, err := matchResponseQuestion(b, q)
 	if err != nil {
 		return Response{}, err
 	}
-	r := Response{ID: id, RCode: RCode(flags & rcodeMask)}
+	r := Response{ID: q.ID, RCode: RCode(flags & rcodeMask)}
 	return readResponseRecords(b, next+questionFieldsLen, q.Type, r)
+}
+
+// Forwarding also accepts truncated replies to trigger a TCP exchange.
+func matchesResponseHeader(b []byte, id uint16) bool {
+	const mask = flagResponse | opcodeMask
+	return len(b) >= HeaderLen && binary.BigEndian.Uint16(b) == id &&
+		binary.BigEndian.Uint16(b[2:])&mask == flagResponse && binary.BigEndian.Uint16(b[4:]) == 1
+}
+
+func responseQuestion(b []byte) ([]byte, int, bool) {
+	name, next, ok := unpackDomain(b, HeaderLen, len(b), true)
+	return name, next, ok && len(b)-next >= questionFieldsLen
 }
 
 func matchResponseQuestion(b []byte, q Question) (int, error) {
@@ -56,9 +66,8 @@ func matchResponseQuestion(b []byte, q Question) (int, error) {
 	if !ok {
 		return 0, &FieldError{Field: "Question.Name", Err: errDNSName}
 	}
-	name, next, ok := unpackDomain(b, HeaderLen, len(b), true)
-	if !ok || len(b)-next < questionFieldsLen ||
-		!equalDomain(name, expected) ||
+	name, next, ok := responseQuestion(b)
+	if !ok || !equalDomain(name, expected) ||
 		Type(binary.BigEndian.Uint16(b[next:])) != q.Type ||
 		Class(binary.BigEndian.Uint16(b[next+2:])) != ClassIN {
 		return 0, responseError("response question does not match")

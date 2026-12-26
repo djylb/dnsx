@@ -191,11 +191,10 @@ func startLocal[K loopbackKey](ctx context.Context, c ListenConfig[K], ap netip.
 		closeSockets(pc, ln)
 		return nil, fmt.Errorf("dnsx: listen %s: %w", ap, listenError(c.System, err))
 	}
-	forward, _ := c.System.(SystemForwarder)
 	return start(ServerConfig{
 		Scope: c.Scope, Clock: c.Clock, UDP: pc, TCP: ln, Addr: ap.Addr(),
 		OnQuery: c.OnQuery, OnTCPQuery: c.OnTCPQuery, Idle: c.Idle, MaxInflight: c.MaxInflight,
-	}, forward)
+	}, c.System)
 }
 
 func closeSystem(ctx context.Context, system interface {

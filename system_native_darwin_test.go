@@ -8,11 +8,19 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/djylb/dnsx"
 )
 
-func nativeDNSReadback(ctx context.Context, t *testing.T, _, suffix string, addr netip.Addr) {
+func nativeDNSReadback(ctx context.Context, t *testing.T, instance, suffix string, addr netip.Addr) {
 	t.Helper()
 	data, err := fs.ReadFile(os.DirFS("/etc/resolver"), suffix)
+	cmd := exec.CommandContext(ctx, "scutil")
+	cmd.Stdin = strings.NewReader("list State:/Network/Service/dnsx-" + dnsx.InstanceTag(instance) + "/DNS\n")
+	out, readErr := cmd.CombinedOutput()
+	if readErr != nil || strings.Contains(string(out), dnsx.InstanceTag(instance)) != addr.IsValid() {
+		t.Fatal("dynamic resolver mismatch", readErr)
+	}
 	if !addr.IsValid() {
 		if !os.IsNotExist(err) {
 			t.Fatalf("rule removal: %s (%v)", data, err)
@@ -22,7 +30,12 @@ func nativeDNSReadback(ctx context.Context, t *testing.T, _, suffix string, addr
 	if err != nil || !strings.Contains(string(data), "nameserver "+addr.String()) {
 		t.Fatalf("resolver file: %s (%v)", data, err)
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/dscacheutil", "-q", "host", "-a", "name", "answer."+suffix)
+	nativeLookup(ctx, t, "answer."+suffix)
+}
+
+func nativeLookup(ctx context.Context, t *testing.T, name string) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "/usr/bin/dscacheutil", "-q", "host", "-a", "name", name)
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "192.0.2.123") {
 		t.Fatalf("native DNS query: %s (%v)", out, err)

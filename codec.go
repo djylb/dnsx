@@ -85,7 +85,7 @@ const (
 	flagTruncated          = 0x0200
 	flagRecursionAvailable = 0x0080
 	flagRecursionDesired   = 0x0100
-	opcodeShift            = 11
+	opcodeMask             = 0x7800
 	rcodeMask              = 0xf
 	rcodeBits              = 4
 	extendedRCodeShift     = 24
@@ -121,7 +121,7 @@ func ParseQuery(b []byte) (Query, RCode, bool) {
 		return Query{}, 0, false
 	}
 	x := Query{ID: binary.BigEndian.Uint16(b), rd: flags&flagRecursionDesired != 0, udpSize: defaultUDPSize}
-	if (flags>>opcodeShift)&0xf != 0 {
+	if flags&opcodeMask != 0 {
 		return x, RCodeNotImp, true
 	}
 	if binary.BigEndian.Uint16(b[4:]) != 1 {

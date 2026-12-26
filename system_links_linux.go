@@ -136,8 +136,7 @@ func linkKind(data []byte) string {
 	return ""
 }
 
-// Delete only the inspected index. RemoveDummy matches every link with
-// the alias and cannot remove older links without an alias.
+// Delete only the inspected index, including a link interrupted before tagging.
 func deleteDNSLink(index int32) error {
 	request := struct {
 		Header unix.NlMsghdr

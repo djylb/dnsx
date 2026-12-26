@@ -13,7 +13,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 const (
@@ -30,12 +33,21 @@ var ErrUnsupportedOS = fmt.Errorf("%w: unsupported OS release", ErrUnavailable)
 // ErrNotReady reports a backend that may become available later.
 var ErrNotReady = fmt.Errorf("%w: backend not ready", ErrUnavailable)
 
+// ErrRootUnsupported indicates that the open backend cannot register ".".
+var ErrRootUnsupported = errors.New("dnsx: root registration unsupported")
+
+// ErrNoUpstream indicates that no original resolver serves this question.
+var ErrNoUpstream = errors.New("dnsx: no upstream resolver")
+
 // ErrOpen reports an operation that requires a closed system DNS adapter.
 var ErrOpen = errors.New("dnsx: system DNS already open")
 
 // SystemDNS installs system resolver rules for one instance. The caller
 // serializes lifecycle operations and uses a bounded context for each one.
 type SystemDNS interface {
+	SystemForwarder
+	// SupportsRoot reports the capability of the backend selected by Open.
+	SupportsRoot() bool
 	// Sweep removes stale registrations, including those of other dead
 	// instances. Call it before Open.
 	Sweep(ctx context.Context) error
@@ -60,26 +72,27 @@ type Overlap struct {
 
 // InstallOptions describes the listener and suffixes to register.
 type InstallOptions struct {
+	// Suffixes may include "." for names without a more specific system rule.
 	Suffixes []string
 	// Port is the bound DNS port. Zero means 53. System adapters require 53.
 	Port uint16
 }
 
-// SystemForwarder is an optional capability for global system DNS adapters.
-// ListenLocal calls Forward when OnQuery declines a message. It may call
-// Forward concurrently for UDP and TCP. Forward must honor cancellation.
-// Return false to decline forwarding. A forwarding failure may be expressed
-// as a DNS SERVFAIL response. Wrappers around a global adapter must expose
-// this capability to keep upstream resolution working.
+// SystemForwarder handles declined queries during global registration.
+// Forward may run concurrently. It returns nil, nil when inactive, and
+// ErrNoUpstream when the original resolver set is empty. ListenLocal
+// translates forwarding errors into SERVFAIL.
 type SystemForwarder interface {
-	Forward(ctx context.Context, message []byte) ([]byte, bool)
+	Forward(ctx context.Context, message []byte) ([]byte, error)
 }
 
 // SystemConfig identifies the OS resolver rules belonging to an instance.
 type SystemConfig struct {
-	// OnDial opens an upstream socket on the original network path. It has
-	// the same signature as net.Dialer.DialContext.
-	OnDial   func(context.Context, string, string) (net.Conn, error)
+	// Clock drives upstream refresh and request timeouts. Nil uses real time.
+	Clock timeshim.Clock
+	// OnDial opens an upstream socket on the original network path. The last
+	// argument is the interface name, empty for unscoped and loopback servers.
+	OnDial   func(ctx context.Context, network, address, link string) (net.Conn, error)
 	Instance string
 	// AllowResolvconf enables an exclusive, machine-wide DNS registration on
 	// Linux when scoped backends are unavailable. After an unclean shutdown,
@@ -90,6 +103,9 @@ type SystemConfig struct {
 // System is the operating system's resolver adapter.
 type System struct {
 	driver  systemDriver
+	clock   timeshim.Clock
+	dial    upstreamDial
+	active  atomic.Pointer[routeCache]
 	tag     string
 	claim   func(string) (func(), error)
 	release func()
@@ -100,6 +116,7 @@ type System struct {
 
 // systemDriver takes validated, normalized registrations on port 53.
 type systemDriver interface {
+	forwarding() forwarding
 	sweep(ctx context.Context, reap reapFunc) error
 	Open(ctx context.Context, addr netip.Addr) (netip.Addr, error)
 	Install(ctx context.Context, suffixes []string) ([]Overlap, error)
@@ -122,6 +139,8 @@ func NewSystemDNS(c SystemConfig) (*System, error) {
 	}
 	s.tag = instanceTag(c.Instance)
 	s.claim = claimTag
+	s.clock = c.Clock
+	s.dial = c.OnDial
 	return s, nil
 }
 
@@ -203,6 +222,20 @@ func (s *System) Open(ctx context.Context, addr netip.Addr) (netip.Addr, error) 
 	return a, nil
 }
 
+// SupportsRoot reports whether the opened backend can register ".".
+func (s *System) SupportsRoot() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addr.IsValid() && s.driver.forwarding().root
+}
+
+func systemDomain(name string) string {
+	if name == "." {
+		return name
+	}
+	return normalize(name)
+}
+
 // Install replaces the suffix registrations and returns known overlaps.
 // Overlaps are advisory and do not trigger rollback.
 func (s *System) Install(ctx context.Context, opts InstallOptions) ([]Overlap, error) {
@@ -217,6 +250,10 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) ([]Overlap, e
 	}
 	want := make([]string, 0, len(opts.Suffixes))
 	for i, suffix := range opts.Suffixes {
+		if suffix == "." {
+			want = append(want, suffix)
+			continue
+		}
 		suffix = normalize(suffix)
 		if !validName(suffix) {
 			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Suffixes[%d]", i), Err: errDNSSuffix})
@@ -229,21 +266,62 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) ([]Overlap, e
 	}
 	slices.Sort(want)
 	want = slices.Compact(want)
+	return s.install(ctx, want)
+}
+
+func (s *System) install(ctx context.Context, want []string) ([]Overlap, error) {
+	f := s.driver.forwarding()
+	root := slices.Contains(want, ".")
+	if root && !f.root {
+		return nil, ErrRootUnsupported
+	}
+	// A query can arrive as soon as the first rule is published.
+	enable := f.enabled(root, want)
+	wasActive := s.active.Load() != nil
+	if enable && !wasActive {
+		s.active.Store(s.prepareRoutes(ctx, f))
+	}
 	report, err := s.driver.Install(ctx, want)
 	if err != nil {
-		if _, unchanged := errors.AsType[*systemInstallUnchangedError](err); unchanged {
-			return nil, wrapSystemError(err)
+		restoreErr := s.rollback(ctx, err)
+		if restoreErr == nil && !wasActive {
+			s.stopForwarding()
 		}
-		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
-		defer cancel()
-		_, restoreErr := s.driver.Install(restore, s.current)
 		return nil, wrapSystemError(errors.Join(err, restoreErr))
 	}
+	if !enable {
+		s.stopForwarding()
+	}
 	s.current = want
+	return sortedOverlaps(report), nil
+}
+
+func sortedOverlaps(report []Overlap) []Overlap {
 	slices.SortFunc(report, func(a, b Overlap) int {
 		return cmp.Or(strings.Compare(a.Suffix, b.Suffix), strings.Compare(a.Other, b.Other), strings.Compare(a.Domain, b.Domain))
 	})
-	return slices.Compact(report), nil
+	return slices.Compact(report)
+}
+
+func (s *System) rollback(ctx context.Context, err error) error {
+	if _, unchanged := errors.AsType[*systemInstallUnchangedError](err); unchanged {
+		return nil
+	}
+	restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
+	defer cancel()
+	_, restoreErr := s.driver.Install(restore, s.current)
+	if restoreErr != nil {
+		return fmt.Errorf("restore registration: %w", restoreErr)
+	}
+	return nil
+}
+
+func (s *System) stopForwarding() *routeCache {
+	c := s.active.Swap(nil)
+	if c != nil {
+		c.close()
+	}
+	return c
 }
 
 // Close releases registrations and resources, and can be retried on error.
@@ -253,7 +331,12 @@ func (s *System) Close(ctx context.Context) error {
 	if s.release == nil {
 		return nil
 	}
+	c := s.stopForwarding()
 	if err := s.driver.Close(ctx); err != nil {
+		// The registration may still be live until a later Close succeeds.
+		if c != nil {
+			s.active.Store(&routeCache{clock: c.clock, lookup: c.lookup, listener: c.listener, latest: c.latest})
+		}
 		return wrapSystemError(err)
 	}
 	s.release()
@@ -268,16 +351,6 @@ func wrapSystemError(err error) error {
 		return nil
 	}
 	return fmt.Errorf("dnsx: system DNS: %w", err)
-}
-
-// Forward handles a query through the original upstream resolvers when
-// the active backend replaces the system resolver globally.
-func (s *System) Forward(ctx context.Context, message []byte) ([]byte, bool) {
-	f, ok := s.driver.(SystemForwarder)
-	if !ok {
-		return nil, false
-	}
-	return f.Forward(ctx, message)
 }
 
 func systemPortError(port uint16) *FieldError {

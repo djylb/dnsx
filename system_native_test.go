@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +31,7 @@ func TestNativeSystemDNS(t *testing.T) {
 	}
 	tag := "dnsx-" + hex.EncodeToString(nonce[:])
 	suffix := tag + ".example.com"
-	name := "answer." + suffix
+	name := rootName(suffix)
 	cfg := dnsx.SystemConfig{Instance: tag}
 	system, createErr := dnsx.NewSystemDNS(cfg)
 	if createErr != nil {
@@ -53,16 +55,51 @@ func TestNativeSystemDNS(t *testing.T) {
 	checkNativeSystemRegistration(ctx, t, system, tag, suffix, addr)
 }
 
+func rootName(suffix string) string {
+	return "answer.root-" + suffix
+}
+
 func checkNativeSystemRegistration(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix string, addr netip.Addr) {
 	t.Helper()
-	if _, err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
+	server, err := url.Parse(os.Getenv("DNSX_TEST_URL"))
+	if err != nil || server.Hostname() == "" {
+		t.Fatal("missing runner URL")
+	}
+	host := server.Hostname()
+	verifyNativeUpstream(ctx, t, host)
+	if !system.SupportsRoot() {
+		t.Fatal("root unsupported")
+	}
+	if _, err = system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix, "."}}); err != nil {
 		t.Fatal(err)
 	}
 	nativeDNSReadback(ctx, t, tag, suffix, addr)
-	if err := system.Close(ctx); err != nil {
+	nativeLookup(ctx, t, rootName(suffix))
+	question := dnsx.Question{Name: host, Type: dnsx.TypeA}
+	wire, err := dnsx.NewQuery(question)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := system.Forward(ctx, wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := dnsx.ParseResponse(reply, question)
+	if err != nil || len(parsed.Answers) == 0 {
+		t.Fatalf("upstream reply: %v %v", parsed, err)
+	}
+	if err = system.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
 	nativeDNSReadback(ctx, t, tag, suffix, netip.Addr{})
+	verifyNativeUpstream(ctx, t, host)
+}
+
+func verifyNativeUpstream(ctx context.Context, t *testing.T, host string) {
+	t.Helper()
+	if answers, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host); err != nil || len(answers) == 0 {
+		t.Fatal(answers, err)
+	}
 }
 
 func startNativeResolver(ctx context.Context, t *testing.T, tag, suffix, name string, addr netip.Addr) {
@@ -83,16 +120,18 @@ func startNativeResolver(ctx context.Context, t *testing.T, tag, suffix, name st
 	t.Cleanup(func() { owner.Close(nil); <-owner.Finished() })
 	expected := netip.MustParseAddr("192.0.2.123")
 	var resolver dnsx.Resolver
-	if updateErr := resolver.Update(tag, dnsx.Zone{Suffix: suffix, OnLookup: func(q dnsx.Question) dnsx.Answer {
-		if q.Name == name {
-			if q.Type != dnsx.TypeA {
-				return dnsx.Answer{}
+	for _, zone := range []string{suffix, strings.TrimPrefix(name, "answer.")} {
+		if updateErr := resolver.Update(tag+zone, dnsx.Zone{Suffix: zone, OnLookup: func(q dnsx.Question) dnsx.Answer {
+			if q.Name == "answer."+zone {
+				if q.Type != dnsx.TypeA {
+					return dnsx.Answer{}
+				}
+				return dnsx.Answer{Records: []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, Data: expected.AsSlice()}}}
 			}
-			return dnsx.Answer{Records: []dnsx.Record{{Name: q.Name, Type: dnsx.TypeA, Data: expected.AsSlice()}}}
+			return dnsx.Answer{Code: dnsx.RCodeNXDomain}
+		}}); updateErr != nil {
+			t.Fatal(updateErr)
 		}
-		return dnsx.Answer{Code: dnsx.RCodeNXDomain}
-	}}); updateErr != nil {
-		t.Fatal(updateErr)
 	}
 	if _, err := dnsx.Start(dnsx.ServerConfig{Scope: owner, Addr: addr, UDP: pc, TCP: ln, OnQuery: resolver.Handle}); err != nil {
 		t.Fatal(err)

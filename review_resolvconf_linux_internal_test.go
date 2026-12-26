@@ -25,8 +25,8 @@ func reviewResolvconfQuery(t *testing.T, dial func(context.Context, string, stri
 			t.Errorf("query panicked for dial result: %v", v)
 		}
 	}()
-	r := &resolvconfDNS{dial: dial}
-	_, got := r.query(context.Background(), "udp", server, wire)
+	r := upstream{addr: server}
+	_, got := r.query(context.Background(), func(ctx context.Context, n, a, _ string) (net.Conn, error) { return dial(ctx, n, a) }, upstreamUDP, wire)
 	return got
 }
 
