@@ -63,7 +63,10 @@ func (w *windowsDNS) sweep(ctx context.Context, reap reapFunc) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		if err := reap(tag, func() error { return w.update(ctx, nrptUpdate{tag: tag}) }); err != nil {
+		if err := reap(tag, func() error {
+			_, err := w.update(ctx, nrptUpdate{tag: tag})
+			return err
+		}); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -93,26 +96,50 @@ func (w *windowsDNS) Open(_ context.Context, lo netip.Addr) (netip.Addr, error) 
 	return lo, nil
 }
 
-func (w *windowsDNS) Install(ctx context.Context, suffixes []string) error {
+func (w *windowsDNS) Install(ctx context.Context, suffixes []string) ([]Overlap, error) {
 	if len(suffixes) > 0 && w.hasPolicy() {
-		return &systemInstallUnchangedError{errPolicyOverride}
+		return nil, &systemInstallUnchangedError{errPolicyOverride}
 	}
 	update := nrptUpdate{tag: w.tag}
 	if len(suffixes) > 0 {
 		names := make([]string, 0, len(suffixes))
 		for _, suffix := range suffixes {
 			if !validName(suffix) {
-				return errNRPTNamespace
+				return nil, errNRPTNamespace
 			}
 			names = append(names, "."+suffix)
 		}
 		update.names = strings.Join(names, ",")
 		update.server = w.lo.String()
 	}
-	return w.update(ctx, update)
+	out, err := w.update(ctx, update)
+	if err != nil || len(suffixes) == 0 {
+		return nil, err
+	}
+	return nrptOverlaps(consoleText(out, consoleCP()), suffixes), nil
 }
 
-func (w *windowsDNS) update(ctx context.Context, update nrptUpdate) error {
+func nrptOverlaps(text string, suffixes []string) []Overlap {
+	var report []Overlap
+	for row := range strings.SplitSeq(text, "\n") {
+		name, raw, ok := strings.Cut(strings.TrimSpace(row), "\t")
+		if !ok || name == "" {
+			continue
+		}
+		domain := normalize(strings.TrimPrefix(raw, "."))
+		if !validName(domain) {
+			continue
+		}
+		for _, suffix := range suffixes {
+			if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
+				report = append(report, Overlap{Suffix: suffix, Other: name, Domain: domain})
+			}
+		}
+	}
+	return report
+}
+
+func (w *windowsDNS) update(ctx context.Context, update nrptUpdate) ([]byte, error) {
 	if w.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, w.timeout)
@@ -120,12 +147,15 @@ func (w *windowsDNS) update(ctx context.Context, update nrptUpdate) error {
 	}
 	out, err := w.run(ctx, update)
 	if err != nil {
-		return fmt.Errorf("NRPT update: %s: %w", strings.TrimSpace(consoleText(out, consoleCP())), err)
+		return nil, fmt.Errorf("NRPT update: %s: %w", strings.TrimSpace(consoleText(out, consoleCP())), err)
 	}
-	return nil
+	return out, nil
 }
 
-func (w *windowsDNS) Close(ctx context.Context) error { return w.Install(ctx, nil) }
+func (w *windowsDNS) Close(ctx context.Context) error {
+	_, err := w.Install(ctx, nil)
+	return err
+}
 
 type nrptUpdate struct {
 	tag, names, server string
@@ -159,6 +189,18 @@ if ($env:DNSX_NRPT_NAMES) {
 }
 foreach ($rule in $owned) { Remove-DnsClientNrptRule -Name $rule.Name -Force }
 if ($owned.Count -gt 0) { Clear-DnsClientCache }
+if ($env:DNSX_NRPT_NAMES) {
+    try {
+        foreach ($rule in Get-DnsClientNrptRule) {
+            if ($rule.Comment -ceq $comment) { continue }
+            foreach ($domain in $rule.Namespace) {
+                [Console]::WriteLine($rule.Name + [char]9 + $domain)
+            }
+        }
+    } catch {
+        # A failed diagnostic read must not undo the update.
+    }
+}
 `
 
 func runNRPT(ctx context.Context, update nrptUpdate) ([]byte, error) {

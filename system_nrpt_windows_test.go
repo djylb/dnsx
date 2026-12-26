@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,7 +17,9 @@ import (
 	"github.com/djylb/dnsx"
 )
 
-const oldNRPTNamespace = ".old.example"
+const oldSuffix = "old.example"
+const manualRule = "manual"
+const oldNRPTNamespace = "." + oldSuffix
 
 func TestWindowsNRPTLifecycle(t *testing.T) {
 	t.Parallel()
@@ -29,7 +32,7 @@ func TestWindowsNRPTLifecycle(t *testing.T) {
 	foreign := []testNRPTRule{
 		{"other", "dnsx:" + otherTag, []string{".other.example"}, []string{"127.100.0.3"}},
 		{"similar", comment + "-other", []string{oldNRPTNamespace}, []string{"192.0.2.1"}},
-		{"manual", "admin", []string{oldNRPTNamespace}, []string{"192.0.2.2"}},
+		{manualRule, "admin", []string{oldNRPTNamespace, ".sub.OLD.example.", ".notold.example", ".example"}, []string{"192.0.2.2"}},
 	}
 	stale := testNRPTRule{"stale", comment, []string{".stale.example"}, []string{loopback.String()}}
 	staleRules := append(append([]testNRPTRule(nil), foreign...), stale)
@@ -45,7 +48,18 @@ func TestWindowsNRPTLifecycle(t *testing.T) {
 		t.Fatalf("Open = %v, %v", addr, err)
 	}
 	install := func(suffixes ...string) error {
-		return system.Install(ctx, dnsx.InstallOptions{Suffixes: suffixes})
+		report, err := system.Install(ctx, dnsx.InstallOptions{Suffixes: suffixes})
+		if err == nil && slices.Contains(suffixes, oldSuffix) && !slices.Equal(report, []dnsx.Overlap{
+			{Suffix: oldSuffix, Other: manualRule, Domain: oldSuffix},
+			{Suffix: oldSuffix, Other: manualRule, Domain: "sub.old.example"},
+			{Suffix: oldSuffix, Other: "similar", Domain: oldSuffix},
+		}) {
+			t.Fatalf("overlaps = %+v", report)
+		}
+		if err != nil {
+			return fmt.Errorf("install: %w", err)
+		}
+		return nil
 	}
 
 	checkUntrackedNRPTRule(t, &fake, install, staleRules, foreign)
@@ -69,7 +83,7 @@ func replaceNRPTRule(t *testing.T, fake *testNRPT, install func(...string) error
 	if err := install("stale.example"); err != nil {
 		t.Fatal(err)
 	}
-	if err := install("old.example", "extra.example"); err != nil {
+	if err := install(oldSuffix, "extra.example"); err != nil {
 		t.Fatal(err)
 	}
 	previous := testNRPTRule{fmt.Sprintf("added-%d", fake.calls), comment, []string{".extra.example", oldNRPTNamespace}, []string{address}}

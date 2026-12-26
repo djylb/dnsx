@@ -19,23 +19,8 @@ import (
 	"github.com/djylb/tunx/routedrv"
 )
 
-type linuxDNS struct {
-	listLinks  func() ([]dnsLink, error)
-	deleteLink func(int32) error
-	remove     func() error
-	addr       netip.Addr
-	name       string
-}
-
 func newSystemDNS(c SystemConfig) (*System, error) {
-	var available []systemDriver
-	why := resolvedHere("/proc")
-	if resolvedAvailable(why) {
-		available = append(available, newLinux(c.Instance))
-	}
-	if networkManagerAvailable(context.Background()) {
-		available = append(available, newNetworkManager(c.Instance))
-	}
+	available, probeErr := scopedBackends(c.Instance, canUseResolved(), canUseNM())
 	if c.AllowResolvconf {
 		if path := resolvconfBackend(); path != "" {
 			available = append(available, newResolvconf(c, path))
@@ -43,10 +28,7 @@ func newSystemDNS(c SystemConfig) (*System, error) {
 	}
 	switch len(available) {
 	case 0:
-		if why != "" {
-			return nil, fmt.Errorf("%w: %s", ErrUnavailable, why)
-		}
-		return nil, fmt.Errorf("%w: no active supported Linux resolver backend", ErrUnavailable)
+		return nil, probeErr
 	case 1:
 		return &System{driver: available[0]}, nil
 	default:
@@ -54,11 +36,33 @@ func newSystemDNS(c SystemConfig) (*System, error) {
 	}
 }
 
-func resolvedAvailable(why string) bool {
-	if why != "" || !routedrv.CanManageLinks() || !usesResolved() {
-		return false
+func scopedBackends(instance string, resolvedInstalled, nmInstalled bool) ([]systemDriver, error) {
+	var available []systemDriver
+
+	if !resolvedInstalled && !nmInstalled {
+		return nil, fmt.Errorf("%w: no usable Linux resolver tools", ErrUnavailable)
 	}
-	_, err := exec.LookPath("resolvectl")
+	why := resolvedHere("/proc")
+	if resolvedInstalled && why == "" && usesResolved() {
+		available = append(available, newLinux(instance))
+	}
+	if nmInstalled && networkManagerAvailable(context.Background()) {
+		available = append(available, newNetworkManager(instance))
+	}
+	if len(available) > 0 {
+		return available, nil
+	}
+	if why == "" {
+		why = "no active supported Linux resolver backend"
+	}
+	return nil, fmt.Errorf("%w: %s", ErrNotReady, why)
+}
+
+func canUseResolved() bool { return hasCommand("resolvectl") && routedrv.CanManageLinks() }
+func canUseNM() bool       { return hasCommand("nmcli") && hasCommand("busctl") }
+
+func hasCommand(name string) bool {
+	_, err := exec.LookPath(name)
 	return err == nil
 }
 
@@ -73,8 +77,7 @@ func networkManagerAvailable(ctx context.Context) bool {
 	}
 	switch strings.TrimSpace(string(mode)) {
 	case `s "dnsmasq"`, `s "systemd-resolved"`:
-		_, err = exec.LookPath("nmcli")
-		return err == nil
+		return true
 	default:
 		return false
 	}
@@ -137,17 +140,18 @@ func (f *linuxFallback) Open(ctx context.Context, loopback netip.Addr) (netip.Ad
 	return netip.Addr{}, errors.Join(errs...)
 }
 
-func (f *linuxFallback) Install(ctx context.Context, suffixes []string) error {
+func (f *linuxFallback) Install(ctx context.Context, suffixes []string) ([]Overlap, error) {
 	f.mu.RLock()
 	active := f.active
 	f.mu.RUnlock()
 	if active == nil {
-		return ErrClosed
+		return nil, ErrClosed
 	}
-	if err := active.Install(ctx, suffixes); err != nil {
-		return fmt.Errorf("install Linux resolver rules: %w", err)
+	report, err := active.Install(ctx, suffixes)
+	if err != nil {
+		return nil, fmt.Errorf("install Linux resolver rules: %w", err)
 	}
-	return nil
+	return report, nil
 }
 
 func (f *linuxFallback) Close(ctx context.Context) error {
@@ -181,6 +185,9 @@ func newLinux(instance string) *linuxDNS {
 	tag, h := tagFromDigest(digest), digest[5]
 	return &linuxDNS{
 		listLinks:  listDNSLinks,
+		addAddress: addDNSAddress,
+		create:     routedrv.OpenDummy,
+		run:        resolvectl,
 		deleteLink: deleteDNSLink,
 		name:       "dx" + tag,
 		addr:       dnsLinkAddress(1 + h%254),
@@ -245,73 +252,8 @@ func processNamespace(root *os.Root, proc, process, name, self string) string {
 	return name + " is not running here"
 }
 
-func (l *linuxDNS) sweep(ctx context.Context, reap reapFunc) error {
-	links, err := l.listLinks()
-	if err != nil {
-		return fmt.Errorf("list dummy links: %w", err)
-	}
-	var failures []error
-	for _, link := range links {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(append(failures, err)...)
-		}
-		if !link.owned() {
-			continue
-		}
-		err := reap(strings.TrimPrefix(link.name, "dx"), func() error {
-			return l.deleteLink(link.index)
-		})
-		if err != nil {
-			failures = append(failures, fmt.Errorf("remove dummy link %s: %w", link.name, err))
-		}
-	}
-	return errors.Join(failures...)
-}
-
-// Open creates the link with the resolver address.
-func (l *linuxDNS) Open(context.Context, netip.Addr) (netip.Addr, error) {
-	remove, err := routedrv.OpenDummy(l.name, netip.PrefixFrom(l.addr, ipv4Bits))
-	if err != nil {
-		return netip.Addr{}, fmt.Errorf("dummy link %s: %w", l.name, err)
-	}
-	l.remove = remove
-	return l.addr, nil
-}
-
-// Install sets the link's DNS server and routing domains to suffixes
-// (none: reverts the link's settings).
-func (l *linuxDNS) Install(ctx context.Context, suffixes []string) error {
-	if len(suffixes) == 0 {
-		return resolvectl(ctx, "revert", l.name)
-	}
-	if err := resolvectl(ctx, "default-route", l.name, "false"); err != nil {
-		return err
-	}
-	if err := resolvectl(ctx, "dns", l.name, l.addr.String()); err != nil {
-		return err
-	}
-	doms := make([]string, 0, len(suffixes))
-	for _, s := range suffixes {
-		doms = append(doms, "~"+s)
-	}
-	return resolvectl(ctx, append([]string{"domain", l.name}, doms...)...)
-}
-
-// Close deletes the link (resolved drops its settings with it).
-func (l *linuxDNS) Close(context.Context) error {
-	if l.remove == nil {
-		return nil
-	}
-	err := l.remove()
-	if err == nil {
-		l.remove = nil
-	}
-	return err
-}
-
-func resolvectl(ctx context.Context, args ...string) error {
-	_, err := command(ctx, nil, "resolvectl", args...)
-	return err
+func resolvectl(ctx context.Context, args ...string) ([]byte, error) {
+	return command(ctx, nil, "resolvectl", args...)
 }
 
 func command(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
@@ -319,6 +261,9 @@ func command(ctx context.Context, stdin io.Reader, name string, args ...string) 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = stdin
+	if name == "resolvectl" {
+		cmd.Env = append(cmd.Environ(), "LC_ALL=C", "SYSTEMD_COLORS=0")
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return out, fmt.Errorf("%s %s: %s: %w", name, strings.Join(args, " "), strings.TrimSpace(string(out)), err)

@@ -55,7 +55,7 @@ func TestNativeSystemDNS(t *testing.T) {
 
 func checkNativeSystemRegistration(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix string, addr netip.Addr) {
 	t.Helper()
-	if err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
+	if _, err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
 		t.Fatal(err)
 	}
 	nativeDNSReadback(ctx, t, tag, suffix, addr)

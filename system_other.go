@@ -2,6 +2,6 @@
 
 package dnsx
 
-func newSystemDNS(SystemConfig) (*System, error) { return nil, ErrUnavailable }
+func newSystemDNS(SystemConfig) (*System, error) { return nil, ErrUnsupportedOS }
 
-func claimTag(string) (func(), error) { return nil, ErrUnavailable }
+func claimTag(string) (func(), error) { return nil, ErrUnsupportedOS }

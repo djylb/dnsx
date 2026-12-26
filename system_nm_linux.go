@@ -2,25 +2,19 @@ package dnsx
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os/exec"
-	"slices"
 	"strings"
 )
 
 var errConnectionInUse = errors.New("connection name is already in use")
 
-type networkManagerDNS struct {
-	run  func(context.Context, ...string) ([]byte, error)
-	addr netip.Addr
-	link string
-	open bool
-}
-
 func newNetworkManager(instance string) *networkManagerDNS {
 	d := newLinux(instance)
-	return &networkManagerDNS{link: d.name, addr: d.addr, run: func(ctx context.Context, args ...string) ([]byte, error) {
+	return &networkManagerDNS{listLinks: listDNSLinks, link: d.name, addr: d.addr, run: func(ctx context.Context, args ...string) ([]byte, error) {
 		return command(ctx, nil, "nmcli", args...)
 	}}
 }
@@ -44,7 +38,7 @@ func (d *networkManagerDNS) sweep(ctx context.Context, reap reapFunc) error {
 			continue
 		}
 		err := reap(tag, func() error {
-			return d.remove(ctx, fields[0], "uuid", fields[2])
+			return d.remove(ctx, fields[0], fields[2], true)
 		})
 		if err != nil {
 			failures = append(failures, err)
@@ -54,14 +48,24 @@ func (d *networkManagerDNS) sweep(ctx context.Context, reap reapFunc) error {
 }
 
 func (d *networkManagerDNS) Open(ctx context.Context, _ netip.Addr) (netip.Addr, error) {
-	_, err := d.run(ctx, "connection", "add", "save", "no", "type", dummyKind, "ifname", d.link, "con-name", d.link,
-		"connection.autoconnect", "no", "ipv4.method", "manual", "ipv4.addresses", netip.PrefixFrom(d.addr, ipv4Bits).String(),
+	links, err := d.listLinks()
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	for _, link := range links {
+		if link.name == d.link {
+			return netip.Addr{}, fmt.Errorf("%w: %s", errForeignLink, d.link)
+		}
+	}
+	uuid := connectionUUID()
+	_, err = d.run(ctx, "connection", "add", "save", "no", "type", dummyKind, "ifname", d.link, "con-name", d.link,
+		"connection.uuid", uuid, "connection.autoconnect", "no", "ipv4.method", "manual", "ipv4.addresses", netip.PrefixFrom(d.addr, ipv4Bits).String(),
 		"ipv4.never-default", "yes", "ipv6.method", "disabled")
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	d.open = true
-	if _, err := d.run(ctx, "connection", "up", "id", d.link); err != nil {
+	d.uuid = uuid
+	if err := d.activate(ctx); err != nil {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
 		defer cancel()
 		return netip.Addr{}, errors.Join(err, d.Close(cleanup))
@@ -69,27 +73,18 @@ func (d *networkManagerDNS) Open(ctx context.Context, _ netip.Addr) (netip.Addr,
 	return d.addr, nil
 }
 
-func (d *networkManagerDNS) Install(ctx context.Context, suffixes []string) error {
-	dns := ""
-	doms := slices.Clone(suffixes)
-	if len(doms) > 0 {
-		dns = d.addr.String()
-		for i := range doms {
-			doms[i] = "~" + doms[i]
-		}
-	}
-	_, err := d.run(ctx, "device", "modify", d.link, "ipv4.dns", dns, "ipv4.dns-search", strings.Join(doms, ","))
-	return err
-}
-
 func (d *networkManagerDNS) Close(ctx context.Context) error {
-	if !d.open {
+	if d.uuid == "" {
 		return nil
 	}
-	if err := d.remove(ctx, d.link, "id", d.link); err != nil {
+	link, err := d.inspect(ctx)
+	if err != nil && !errors.Is(err, errForeignLink) {
 		return err
 	}
-	d.open = false
+	if err := d.remove(ctx, d.link, d.uuid, link.index != 0); err != nil {
+		return err
+	}
+	d.uuid = ""
 	return nil
 }
 
@@ -100,8 +95,8 @@ func nmMissing(err error) bool {
 
 // Connection names are not unique. Recheck the profile under the claim
 // and delete the listed UUID so a namesake cannot be removed with it.
-func (d *networkManagerDNS) remove(ctx context.Context, link, selector, id string) error {
-	fields, err := d.run(ctx, "-g", "connection.id,connection.type,connection.interface-name", "connection", "show", selector, id)
+func (d *networkManagerDNS) remove(ctx context.Context, link, id string, removeDevice bool) error {
+	fields, err := d.run(ctx, "-g", "connection.id,connection.type,connection.interface-name", "connection", "show", "uuid", id)
 	if nmMissing(err) {
 		return nil
 	}
@@ -109,16 +104,19 @@ func (d *networkManagerDNS) remove(ctx context.Context, link, selector, id strin
 		return err
 	}
 	if strings.TrimSuffix(string(fields), "\n") != link+"\ndummy\n"+link {
-		if selector == "id" || link == d.link {
+		if link == d.link {
 			return errConnectionInUse
 		}
 		return nil
 	}
-	if _, err = d.run(ctx, "connection", "delete", selector, id); err != nil {
+	if _, err = d.run(ctx, "connection", "delete", "uuid", id); err != nil {
 		if nmMissing(err) {
 			return nil
 		}
 		return err
+	}
+	if !removeDevice {
+		return nil
 	}
 	return d.deleteDevice(ctx, link)
 }
@@ -136,4 +134,15 @@ func (d *networkManagerDNS) deleteDevice(ctx context.Context, link string) error
 		return nil
 	}
 	return err
+}
+
+// Use a fresh UUID to distinguish our profile from namesakes.
+func connectionUUID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	const versionMask, variantMask = 0xf0, 0xc0
+	const version4, variantRFC = 0x40, 0x80
+	id[6] = id[6]&^versionMask | version4
+	id[8] = id[8]&^variantMask | variantRFC
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
 }

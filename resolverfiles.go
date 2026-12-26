@@ -49,19 +49,19 @@ func (d *resolverFiles) Open(_ context.Context, _ netip.Addr) (netip.Addr, error
 	return d.addr, nil
 }
 
-func (d *resolverFiles) Install(ctx context.Context, suffixes []string) error {
+func (d *resolverFiles) Install(ctx context.Context, suffixes []string) ([]Overlap, error) {
 	for _, suffix := range suffixes {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("install resolver files: %w", err)
+			return nil, fmt.Errorf("install resolver files: %w", err)
 		}
 		if !validName(suffix) {
-			return &FieldError{Field: "Suffixes", Err: errDNSSuffix}
+			return nil, &FieldError{Field: "Suffixes", Err: errDNSSuffix}
 		}
 		if err := d.ensure(suffix); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return d.removeExcept(ctx, suffixes, nil)
+	return nil, d.removeExcept(ctx, suffixes, nil)
 }
 
 func (d *resolverFiles) ensure(suffix string) error {

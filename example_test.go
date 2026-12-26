@@ -108,7 +108,7 @@ func closeExampleSystem(ctx context.Context, system dnsx.SystemDNS) {
 }
 
 func installExampleSystem(ctx context.Context, listener dnsx.Listener, suffix string) {
-	if err := listener.System.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}, Port: listener.Addr.Port()}); err != nil {
+	if _, err := listener.System.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}, Port: listener.Addr.Port()}); err != nil {
 		panic(err)
 	}
 }

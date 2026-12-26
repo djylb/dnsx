@@ -117,9 +117,9 @@ func (r *resolvconfDNS) Open(_ context.Context, addr netip.Addr) (netip.Addr, er
 	return addr, nil
 }
 
-func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) error {
+func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) ([]Overlap, error) {
 	if len(suffixes) == 0 {
-		return r.remove(ctx, r.entry)
+		return nil, r.remove(ctx, r.entry)
 	}
 	// With traditional resolvconf, using the loopback entry suppresses the
 	// later nameservers. Verify that property so private lookups cannot leak.
@@ -128,16 +128,16 @@ func (r *resolvconfDNS) Install(ctx context.Context, suffixes []string) error {
 		flags = append([]string{"-x"}, flags...)
 	}
 	if _, err := r.run(ctx, strings.NewReader("nameserver "+r.addr.String()+"\n"), flags...); err != nil {
-		return err
+		return nil, err
 	}
 	servers, err := readNameservers()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !slices.Equal(servers, []netip.Addr{r.addr}) {
-		return fmt.Errorf("%w, got %v", errNonexclusiveResolver, servers)
+		return nil, fmt.Errorf("%w, got %v", errNonexclusiveResolver, servers)
 	}
-	return nil
+	return nil, nil
 }
 
 func (r *resolvconfDNS) Close(ctx context.Context) error {

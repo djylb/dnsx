@@ -1,6 +1,7 @@
 package dnsx
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,10 +24,11 @@ const (
 // ErrUnavailable reports a missing platform DNS facility.
 var ErrUnavailable = errors.New("dnsx: system DNS unavailable")
 
-// ErrUnsupportedOS reports an operating system release without the DNS
-// facility dnsx drives (Windows before 8: no NRPT cmdlets). It wraps
-// ErrUnavailable.
+// ErrUnsupportedOS reports a platform or release without DNS support.
 var ErrUnsupportedOS = fmt.Errorf("%w: unsupported OS release", ErrUnavailable)
+
+// ErrNotReady reports a backend that may become available later.
+var ErrNotReady = fmt.Errorf("%w: backend not ready", ErrUnavailable)
 
 // ErrOpen reports an operation that requires a closed system DNS adapter.
 var ErrOpen = errors.New("dnsx: system DNS already open")
@@ -43,10 +45,17 @@ type SystemDNS interface {
 	// Install replaces the entire suffix list after the listener is serving.
 	// An empty list withdraws the registration. On failure an adapter should
 	// restore the previous registration and report any restoration error.
-	Install(ctx context.Context, opts InstallOptions) error
+	Install(ctx context.Context, opts InstallOptions) ([]Overlap, error)
 	// Close withdraws registrations and releases adapter resources. It is
 	// idempotent and may be retried after an error, including after failed Open.
 	Close(ctx context.Context) error
+}
+
+// Overlap reports a competing registration for a requested suffix.
+type Overlap struct {
+	Suffix string // Normalized requested suffix.
+	Other  string // Link name or NRPT rule name.
+	Domain string // Competing suffix.
 }
 
 // InstallOptions describes the listener and suffixes to register.
@@ -93,7 +102,7 @@ type System struct {
 type systemDriver interface {
 	sweep(ctx context.Context, reap reapFunc) error
 	Open(ctx context.Context, addr netip.Addr) (netip.Addr, error)
-	Install(ctx context.Context, suffixes []string) error
+	Install(ctx context.Context, suffixes []string) ([]Overlap, error)
 	Close(ctx context.Context) error
 }
 
@@ -194,12 +203,13 @@ func (s *System) Open(ctx context.Context, addr netip.Addr) (netip.Addr, error) 
 	return a, nil
 }
 
-// Install replaces the suffix registrations.
-func (s *System) Install(ctx context.Context, opts InstallOptions) error {
+// Install replaces the suffix registrations and returns known overlaps.
+// Overlaps are advisory and do not trigger rollback.
+func (s *System) Install(ctx context.Context, opts InstallOptions) ([]Overlap, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.addr.IsValid() {
-		return ErrClosed
+		return nil, ErrClosed
 	}
 	var invalid Errors
 	if e := systemPortError(opts.Port); e != nil {
@@ -215,20 +225,25 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) error {
 		want = append(want, suffix)
 	}
 	if len(invalid) != 0 {
-		return invalid
+		return nil, invalid
 	}
 	slices.Sort(want)
 	want = slices.Compact(want)
-	if err := s.driver.Install(ctx, want); err != nil {
+	report, err := s.driver.Install(ctx, want)
+	if err != nil {
 		if _, unchanged := errors.AsType[*systemInstallUnchangedError](err); unchanged {
-			return wrapSystemError(err)
+			return nil, wrapSystemError(err)
 		}
 		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
 		defer cancel()
-		return wrapSystemError(errors.Join(err, s.driver.Install(restore, s.current)))
+		_, restoreErr := s.driver.Install(restore, s.current)
+		return nil, wrapSystemError(errors.Join(err, restoreErr))
 	}
 	s.current = want
-	return nil
+	slices.SortFunc(report, func(a, b Overlap) int {
+		return cmp.Or(strings.Compare(a.Suffix, b.Suffix), strings.Compare(a.Other, b.Other), strings.Compare(a.Domain, b.Domain))
+	})
+	return slices.Compact(report), nil
 }
 
 // Close releases registrations and resources, and can be retried on error.

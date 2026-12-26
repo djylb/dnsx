@@ -12,6 +12,9 @@ callback and a separate handler per connection.
   `encoding.BinaryAppender`.
 - `Start` serves existing sockets. `ListenLocal` selects a resolver
   address, handles bind conflicts, and can fall back to loopback.
+  On macOS, a busy fixed resolver address matches `ErrFixedLoopbackInUse`.
+  Select on `Server.Done()` and check `Server.Err()` for a read or accept
+  failure. Normal shutdown returns nil.
 - `NewSystemDNS` prepares scoped DNS changes on Linux, macOS, and Windows.
   Run `Sweep` before `ListenLocal`, then `Install` once the resolver is
   serving. `Sweep` removes stale registrations for this instance and
@@ -24,6 +27,18 @@ callback and a separate handler per connection.
 - Linux uses systemd-resolved or NetworkManager with routing-domain
   support. macOS uses per-domain resolver files, and Windows uses local
   NRPT rules.
+
+Use `errors.Is` with `ErrNotReady` to retry discovery or opening when a
+Linux resolver service is unavailable. `ErrUnsupportedOS` identifies a
+platform or release without support. Both match `ErrUnavailable`.
+
+`Install` returns `([]Overlap, error)`. A successful write may still share
+a suffix with another link or NRPT rule. Each overlap identifies the
+requested `Suffix`, the other link or rule by name (`Other`), and its
+`Domain`. Windows reports equal or more specific rules when readable.
+On Linux, the scoped backends restore a missing dedicated link or
+address and refuse to configure a foreign link with the same name.
+With systemd-resolved, `Install` verifies the domains after writing.
 
 On Linux, set `SystemConfig.AllowResolvconf` to opt in to the exclusive
 resolvconf fallback. It replaces the machine-wide resolver and forwards

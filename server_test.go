@@ -30,8 +30,8 @@ func (*unavailableSystem) Sweep(context.Context) error { return nil }
 func (*unavailableSystem) Open(context.Context, netip.Addr) (netip.Addr, error) {
 	return netip.Addr{}, dnsx.ErrUnavailable
 }
-func (*unavailableSystem) Install(context.Context, dnsx.InstallOptions) error {
-	return dnsx.ErrUnavailable
+func (*unavailableSystem) Install(context.Context, dnsx.InstallOptions) ([]dnsx.Overlap, error) {
+	return nil, dnsx.ErrUnavailable
 }
 func (s *unavailableSystem) Close(context.Context) error { s.closed = true; return nil }
 
@@ -191,9 +191,9 @@ func (s *forwardingSystem) Open(context.Context, netip.Addr) (netip.Addr, error)
 	return s.opened, nil
 }
 
-func (s *forwardingSystem) Install(_ context.Context, opts dnsx.InstallOptions) error {
+func (s *forwardingSystem) Install(_ context.Context, opts dnsx.InstallOptions) ([]dnsx.Overlap, error) {
 	s.installed = opts.Suffixes
-	return nil
+	return nil, nil
 }
 
 func (*forwardingSystem) Close(context.Context) error { return nil }
@@ -246,7 +246,7 @@ func TestListenLocalConcurrentSystemForwarding(t *testing.T) {
 	if err != nil || r.System != sys {
 		t.Fatalf("listen: %+v, %v", r, err)
 	}
-	if installErr := r.System.Install(ctx, dnsx.InstallOptions{Suffixes: []string{"local.test"}, Port: r.Addr.Port()}); installErr != nil {
+	if _, installErr := r.System.Install(ctx, dnsx.InstallOptions{Suffixes: []string{"local.test"}, Port: r.Addr.Port()}); installErr != nil {
 		t.Fatal(installErr)
 	}
 	checkConcurrentForwarding(ctx, t, listener.LocalAddr().String(), sys)
@@ -355,7 +355,7 @@ func TestSystemDNSRequiresPort53(t *testing.T) {
 	t.Parallel()
 	sys := dnsx.NewResolverFilesSystem(t.TempDir(), "")
 	opts := dnsx.InstallOptions{Port: 8053, Suffixes: []string{"ok.test", "bad..name"}}
-	if err := sys.Install(t.Context(), opts); !errors.Is(err, dnsx.ErrClosed) {
+	if _, err := sys.Install(t.Context(), opts); !errors.Is(err, dnsx.ErrClosed) {
 		t.Fatalf("install while closed: %v", err)
 	}
 	lo := netip.MustParseAddr("127.0.0.1")
@@ -366,7 +366,7 @@ func TestSystemDNSRequiresPort53(t *testing.T) {
 		t.Fatalf("sweep while open: %v", err)
 	}
 	var fields dnsx.Errors
-	err := sys.Install(t.Context(), opts)
+	_, err := sys.Install(t.Context(), opts)
 	if !errors.As(err, &fields) || len(fields) != 2 || fields[0].Field != "Port" {
 		t.Fatalf("install validation: %v", err)
 	}

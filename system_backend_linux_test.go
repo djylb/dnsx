@@ -49,7 +49,7 @@ func TestNativeLinuxBackend(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
+	if _, err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}}); err != nil {
 		t.Fatal(err)
 	}
 	checkNativeLinuxLookup(ctx, t, backend, "answer."+suffix, private, func(ctx context.Context) *exec.Cmd {

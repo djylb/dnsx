@@ -17,7 +17,10 @@ func ReadNameservers() ([]netip.Addr, error) { return readNameservers() }
 type LinuxTestDriver struct{ *linuxDNS }
 
 func NewLinuxTestDriver(instance string) LinuxTestDriver {
-	return LinuxTestDriver{newLinux(instance)}
+	d := newLinux(instance)
+	// The native link test runs without a resolver.
+	d.run = func(context.Context, ...string) ([]byte, error) { return nil, nil }
+	return LinuxTestDriver{d}
 }
 
 func (l LinuxTestDriver) Sweep(ctx context.Context) error {

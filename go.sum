@@ -2,8 +2,8 @@ github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1 h1:90cuUz6iX8/0Jf3
 github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1/go.mod h1:yzTOEMNA1ZgXbjlDnSRwZ5xcjjU6SWEHSVuVghAEZJ8=
 github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f h1:u7uA7T3Tl4zbE5VEv6QWD2r4sAzv3npW/FafdvvDPnA=
 github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
-github.com/djylb/tunx v0.0.0-20261225174605-abc75bd24653 h1:oBb2vj/Px/2r3um6YAArBzRe/a9o46RDn6Q7e+aHFcQ=
-github.com/djylb/tunx v0.0.0-20261225174605-abc75bd24653/go.mod h1:p+TgarunTt0cESO6Zvu32JlaCHr1tM7RxjxO5ptrC+U=
+github.com/djylb/tunx v0.0.0-20261226024731-9245daa0e062 h1:tlTcy+CqS769miQZFFHVna/hPiCL6y8IcYQBJ7KjAb4=
+github.com/djylb/tunx v0.0.0-20261226024731-9245daa0e062/go.mod h1:p+TgarunTt0cESO6Zvu32JlaCHr1tM7RxjxO5ptrC+U=
 github.com/godbus/dbus/v5 v5.2.4 h1:F2gUCy++NMIxGmo9J+z5le/+ZC8W1OgeR51P4i9ZB/U=
 github.com/godbus/dbus/v5 v5.2.4/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
 golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=

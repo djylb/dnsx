@@ -2,6 +2,7 @@ package dnsx
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -9,42 +10,6 @@ import (
 
 	"golang.org/x/sys/unix"
 )
-
-const dummyKind = "dummy"
-
-type dnsLink struct {
-	name, kind, alias string
-	addrs             []netip.Addr
-	index             int32
-}
-
-func (l dnsLink) owned() bool {
-	tag, ok := strings.CutPrefix(l.name, "dx")
-	if !ok || !validTag(tag) || l.kind != dummyKind || (l.alias != "" && l.alias != "tunx:dummy:"+l.name) {
-		return false
-	}
-	return dnsAddresses(l.addrs)
-}
-
-func dnsLinkAddress(host byte) netip.Addr {
-	return netip.AddrFrom4([4]byte{169, 254, 53, host})
-}
-
-func dnsAddresses(addrs []netip.Addr) bool {
-	const poolBits = 24
-	pool := netip.PrefixFrom(dnsLinkAddress(0), poolBits)
-	hasIPv4 := false
-	for _, addr := range addrs {
-		if addr.Is6() && !addr.Is4In6() && addr.IsLinkLocalUnicast() {
-			continue
-		}
-		if !addr.Is4() || !pool.Contains(addr) {
-			return false
-		}
-		hasIPv4 = true
-	}
-	return hasIPv4
-}
 
 func listDNSLinks() ([]dnsLink, error) {
 	links, err := routeDump(unix.RTM_GETLINK)
@@ -174,11 +139,6 @@ func linkKind(data []byte) string {
 // Delete only the inspected index. RemoveDummy matches every link with
 // the alias and cannot remove older links without an alias.
 func deleteDNSLink(index int32) error {
-	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
-	if err != nil {
-		return fmt.Errorf("open route socket: %w", err)
-	}
-	defer func() { _ = unix.Close(fd) }()
 	request := struct {
 		Header unix.NlMsghdr
 		Link   unix.IfInfomsg
@@ -190,13 +150,49 @@ func deleteDNSLink(index int32) error {
 	if err != nil {
 		return fmt.Errorf("encode link deletion: %w", err)
 	}
-	if err = unix.Sendto(fd, b, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return fmt.Errorf("send link deletion: %w", err)
+	if err = routeRequest(b); errors.Is(err, unix.ENODEV) {
+		return nil
 	}
-	return deleteAck(fd, request.Header.Seq)
+	return err
 }
 
-func deleteAck(fd int, seq uint32) error {
+// Restore only the missing local address, without replacing an existing one.
+func addDNSAddress(index int32, addr netip.Addr) error {
+	if index <= 0 {
+		return unix.EINVAL
+	}
+	const attrSize = unix.SizeofRtAttr + 4
+	request := struct {
+		Header unix.NlMsghdr
+		Addr   unix.IfAddrmsg
+		Local  unix.RtAttr
+		IP     [4]byte
+	}{
+		Header: unix.NlMsghdr{Len: unix.NLMSG_HDRLEN + unix.SizeofIfAddrmsg + attrSize, Type: unix.RTM_NEWADDR, Flags: unix.NLM_F_REQUEST | unix.NLM_F_ACK | unix.NLM_F_CREATE | unix.NLM_F_EXCL, Seq: 1},
+		Addr:   unix.IfAddrmsg{Family: unix.AF_INET, Prefixlen: ipv4Bits, Index: uint32(index)},
+		Local:  unix.RtAttr{Len: attrSize, Type: unix.IFA_LOCAL},
+		IP:     addr.As4(),
+	}
+	b, err := binary.Append(nil, binary.NativeEndian, request)
+	if err != nil {
+		return fmt.Errorf("encode address: %w", err)
+	}
+	return routeRequest(b)
+}
+
+func routeRequest(b []byte) error {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+	if err != nil {
+		return fmt.Errorf("open route socket: %w", err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err = unix.Sendto(fd, b, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return fmt.Errorf("send route request: %w", err)
+	}
+	return routeAck(fd)
+}
+
+func routeAck(fd int) error {
 	var reply struct {
 		Header unix.NlMsghdr
 		Error  unix.NlMsgerr
@@ -204,20 +200,20 @@ func deleteAck(fd int, seq uint32) error {
 	buf := make([]byte, binary.Size(reply))
 	n, from, err := unix.Recvfrom(fd, buf, 0)
 	if err != nil {
-		return fmt.Errorf("receive link deletion reply: %w", err)
+		return fmt.Errorf("receive route reply: %w", err)
 	}
 	if _, err := binary.Decode(buf[:n], binary.NativeEndian, &reply); err != nil {
-		return fmt.Errorf("decode link deletion reply: %w", err)
+		return fmt.Errorf("decode route reply: %w", err)
 	}
 	sender, ok := from.(*unix.SockaddrNetlink)
-	if !ok || sender.Pid != 0 || reply.Header.Seq != seq || reply.Header.Type != unix.NLMSG_ERROR {
+	if !ok || sender.Pid != 0 || reply.Header.Seq != 1 || reply.Header.Type != unix.NLMSG_ERROR {
 		return unix.EPROTO
 	}
-	if code := reply.Error.Error; code != 0 && code != -int32(unix.ENODEV) {
+	if code := reply.Error.Error; code != 0 {
 		if code > 0 {
 			return unix.EPROTO
 		}
-		return fmt.Errorf("delete link: %w", unix.Errno(-int64(code)))
+		return fmt.Errorf("route request: %w", unix.Errno(-int64(code)))
 	}
 	return nil
 }

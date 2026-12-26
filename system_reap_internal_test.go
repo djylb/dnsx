@@ -51,7 +51,7 @@ func TestSystemClaims(t *testing.T) {
 	if _, err := owner.Open(ctx, lo); err != nil {
 		t.Fatal(err)
 	}
-	if err := owner.Install(ctx, InstallOptions{Suffixes: []string{"owner.test"}}); err != nil {
+	if _, err := owner.Install(ctx, InstallOptions{Suffixes: []string{"owner.test"}}); err != nil {
 		t.Fatal(err)
 	}
 	checkClaimConflict(t, other, dir)

@@ -15,6 +15,9 @@ import (
 // ErrAddressInUse identifies a busy address from an injected listener.
 var ErrAddressInUse = errors.New("dnsx: address in use")
 
+// ErrFixedLoopbackInUse reports a conflict on the fixed macOS resolver address.
+var ErrFixedLoopbackInUse = errors.New("dnsx: fixed loopback address in use by another listener")
+
 // ListenConfig configures the address and socket selection for a local resolver.
 type ListenConfig[K loopbackKey] struct {
 	Scope   *lifecycle.Scope
@@ -78,7 +81,7 @@ func ListenLocal[K loopbackKey](c ListenConfig[K]) (Listener, error) {
 		if done {
 			return out, failure
 		}
-		if c.Fallback.IsValid() || !errors.Is(failure, ErrAddressInUse) && !isAddressInUse(failure) {
+		if c.Fallback.IsValid() || !busyAddress(failure) {
 			return out, failure
 		}
 		busy = append(busy, lo)
@@ -128,6 +131,8 @@ func validateListen[K loopbackKey](c ListenConfig[K]) Errors {
 	return invalid
 }
 
+func busyAddress(err error) bool { return errors.Is(err, ErrAddressInUse) || isAddressInUse(err) }
+
 func bindLocal[K loopbackKey](ctx context.Context, c *ListenConfig[K], lo netip.Addr, out *Listener) (bool, error) {
 	addr := lo
 	if c.System != nil {
@@ -168,14 +173,23 @@ func bindLocal[K loopbackKey](ctx context.Context, c *ListenConfig[K], lo netip.
 		}
 		failure = err
 	}
-	return false, failure
+	return errors.Is(failure, ErrFixedLoopbackInUse), failure
+}
+
+func listenError(adapter SystemDNS, err error) error {
+	if system, ok := adapter.(*System); ok && busyAddress(err) {
+		if _, fixed := system.driver.(*resolverFiles); fixed {
+			err = fmt.Errorf("%w: %w", ErrFixedLoopbackInUse, err)
+		}
+	}
+	return err
 }
 
 func startLocal[K loopbackKey](ctx context.Context, c ListenConfig[K], ap netip.AddrPort) (*Server, error) {
 	pc, ln, err := c.OnListen(ctx, ap)
 	if err != nil {
 		closeSockets(pc, ln)
-		return nil, fmt.Errorf("dnsx: listen %s: %w", ap, err)
+		return nil, fmt.Errorf("dnsx: listen %s: %w", ap, listenError(c.System, err))
 	}
 	forward, _ := c.System.(SystemForwarder)
 	return start(ServerConfig{

@@ -166,10 +166,10 @@ func TestResolverFilesRestoreAfterConflict(t *testing.T) {
 	if err := os.WriteFile(foreign, []byte("nameserver 192.0.2.1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"old.test"}}); err != nil {
+	if _, err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"old.test"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"new.test", foreignSuffix}}); err == nil {
+	if _, err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"new.test", foreignSuffix}}); err == nil {
 		t.Fatal("overwrote conflicting file")
 	}
 	for path, present := range map[string]bool{"old.test": true, "new.test": false, foreignSuffix: true} {
@@ -183,7 +183,7 @@ func TestResolverFilesRestoreAfterConflict(t *testing.T) {
 
 func checkResolverFilesCleanup(t *testing.T, s *dnsx.System, dir, foreignSuffix string) {
 	t.Helper()
-	if err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"../outside"}}); !errors.Is(err, dnsx.ErrInvalid) {
+	if _, err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"../outside"}}); !errors.Is(err, dnsx.ErrInvalid) {
 		t.Fatal(err)
 	}
 	if err := s.Close(t.Context()); err != nil {
