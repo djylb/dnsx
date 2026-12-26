@@ -204,24 +204,30 @@ func (s upstream) connect(ctx context.Context, dial upstreamDial, network string
 }
 
 func (s upstream) query(ctx context.Context, dial upstreamDial, protocol string, q []byte) ([]byte, error) {
-	c, err := s.connect(ctx, dial, protocol)
+	raw, err := s.connect(ctx, dial, protocol)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = c.Close() }()
+	defer func() { _ = raw.Close() }()
 	// Closing interrupts both reads and writes, including when the injected
 	// clock uses a different epoch from the socket's wall clock.
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stop()
-	stream := c
+	c := raw
 	if s.encrypted {
-		name := s.serverName
-		if name == "" {
-			name = s.addr.Addr().WithZone("").String()
-		}
-		stream = tls.Client(c, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12})
+		c = s.secure(c)
 	}
-	return sendQuery(stream, protocol, q)
+	return sendQuery(c, protocol, q)
+}
+
+// secure returns c with TLS. Whoever owns c closes it, without waiting to
+// say goodbye.
+func (s upstream) secure(c net.Conn) net.Conn {
+	name := s.serverName
+	if name == "" {
+		name = s.addr.Addr().WithZone("").String()
+	}
+	return tls.Client(c, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12})
 }
 
 func sendQuery(c net.Conn, protocol string, q []byte) ([]byte, error) {

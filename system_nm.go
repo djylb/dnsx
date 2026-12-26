@@ -246,7 +246,7 @@ func (d *networkManagerDNS) deleteDevice(ctx context.Context, link, id string) e
 // Use a fresh UUID to distinguish our profile from namesakes.
 func connectionUUID() string {
 	var id [16]byte
-	rand.Read(id[:])
+	_, _ = rand.Read(id[:])
 	const versionMask, variantMask = 0xf0, 0xc0
 	const version4, variantRFC = 0x40, 0x80
 	id[6] = id[6]&^versionMask | version4
