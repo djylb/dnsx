@@ -42,6 +42,11 @@ func acquireMutex(name *uint16) (windows.Handle, error) {
 	if err == nil {
 		return h, nil
 	}
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		// It exists and belongs to a user, such as SYSTEM, whose objects this
+		// one may not open. It exists only as long as somebody holds it.
+		return 0, fs.ErrExist
+	}
 	if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return 0, fmt.Errorf("create claim mutex: %w", err)
 	}
