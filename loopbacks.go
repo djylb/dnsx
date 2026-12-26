@@ -51,8 +51,13 @@ type LoopbackConfig[K loopbackKey] struct {
 	Prefix   netip.Prefix
 	// Instance selects the starting point for new allocations.
 	Instance string
-	Initial  LoopbackSnapshot[K]
-	Hold     time.Duration
+	// Initial restores the last snapshot from OnChange. Without it, a key gets
+	// the same address again unless a collision moved it. Keys must stay equal
+	// and keep their binary encoding when stored.
+	Initial LoopbackSnapshot[K]
+	// Hold is how long a released address stays reserved. Zero uses
+	// ReleaseHold.
+	Hold time.Duration
 }
 
 // Loopbacks assigns stable loopback addresses to keys that implement

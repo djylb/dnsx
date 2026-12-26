@@ -98,6 +98,8 @@ func selectServers(routes []dnsRoute, name string, listener netip.Addr) []upstre
 
 // Forward asks the current upstreams outside the registration, on their
 // original interfaces. It never resolves a server address through DNS.
+// With systemd-resolved it keeps the port, TLS mode and server name of each
+// server; strict TLS never falls back to plain DNS.
 func (s *System) Forward(ctx context.Context, message []byte) ([]byte, error) {
 	f := s.active.Load()
 	if f == nil {

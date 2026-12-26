@@ -30,7 +30,8 @@ var ErrUnavailable = errors.New("dnsx: system DNS unavailable")
 // ErrUnsupportedOS reports a platform or release without DNS support.
 var ErrUnsupportedOS = fmt.Errorf("%w: unsupported OS release", ErrUnavailable)
 
-// ErrNotReady reports a backend that may become available later.
+// ErrNotReady reports a backend that may become available later, such as a
+// Linux resolver service that has not started. Try again after a while.
 var ErrNotReady = fmt.Errorf("%w: backend not ready", ErrUnavailable)
 
 // ErrRootUnsupported indicates that the open backend cannot register ".".
@@ -44,6 +45,10 @@ var ErrOpen = errors.New("dnsx: system DNS already open")
 
 // SystemDNS installs system resolver rules for one instance. The caller
 // serializes lifecycle operations and uses a bounded context for each one.
+//
+// Call Sweep, Open, start a listener on the address from Open, Install, and at
+// the end Close before the listener stops. ListenLocal calls Open and starts
+// the listener.
 type SystemDNS interface {
 	SystemForwarder
 	// SupportsRoot reports the capability of the backend selected by Open.
@@ -63,7 +68,9 @@ type SystemDNS interface {
 	Close(ctx context.Context) error
 }
 
-// Overlap reports a competing registration for a requested suffix.
+// Overlap reports a competing registration for a requested suffix: another link
+// with the domain on Linux, or on Windows an NRPT rule for the same or a more
+// specific name. The rules are installed all the same.
 type Overlap struct {
 	Suffix string // Normalized requested suffix.
 	Other  string // Link name or NRPT rule name.
@@ -73,6 +80,14 @@ type Overlap struct {
 // InstallOptions describes the listener and suffixes to register.
 type InstallOptions struct {
 	// Suffixes may include "." for names without a more specific system rule.
+	// Declined queries then go through SystemForwarder. Whether names of a
+	// single label arrive depends on the system: systemd-resolved keeps them
+	// by default, and Windows and macOS usually try their search domains
+	// first.
+	//
+	// With systemd-resolved, other links that serve "." may receive queries
+	// too. On Windows, more specific rules win and group policy can disable
+	// local rules. resolvconf supports "." only with exclusive interfaces.
 	Suffixes []string
 	// Port is the bound DNS port. Zero means 53. System adapters require 53.
 	Port uint16
@@ -83,6 +98,11 @@ type InstallOptions struct {
 // starts shortly after a registration ends, and ErrNoUpstream when the
 // original resolver set is empty. ListenLocal translates forwarding errors
 // into SERVFAIL.
+//
+// System reads the original resolvers when Install begins and again in the
+// background once the list is two seconds old and a query comes. It asks one
+// server at a time and prefers those that answered. If all fail, it reads the
+// list again and repeats the query once if the servers changed.
 type SystemForwarder interface {
 	Forward(ctx context.Context, message []byte) ([]byte, error)
 }
@@ -96,8 +116,10 @@ type SystemConfig struct {
 	OnDial   func(ctx context.Context, network, address, link string) (net.Conn, error)
 	Instance string
 	// AllowResolvconf enables an exclusive, machine-wide DNS registration on
-	// Linux when scoped backends are unavailable. After an unclean shutdown,
-	// run Sweep before relying on system DNS.
+	// Linux when scoped backends are unavailable. The listener then gets every
+	// query, also when only ordinary suffixes are installed. After an unclean
+	// shutdown, run Sweep with the same option before relying on system DNS;
+	// the record it needs survives a reboot.
 	AllowResolvconf bool
 }
 
@@ -194,7 +216,8 @@ func (s *System) Sweep(ctx context.Context) error {
 }
 
 // Open claims the instance until Close and returns the required bind address.
-// If another owner holds the claim, the error wraps fs.ErrExist.
+// If another owner holds the claim, the error wraps fs.ErrExist. The system
+// releases the claim when the process exits.
 func (s *System) Open(ctx context.Context, addr netip.Addr) (netip.Addr, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

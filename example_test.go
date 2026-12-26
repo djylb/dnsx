@@ -1,3 +1,4 @@
+//nolint:contextcheck,wrapcheck // The README shows these functions, with errors passed on as they are.
 package dnsx_test
 
 import (
@@ -12,23 +13,74 @@ import (
 )
 
 func ExampleResolver() {
-	var r dnsx.Resolver
-	err := r.Update("office", dnsx.Zone{Suffix: "example.test", OnLookup: func(q dnsx.Question) dnsx.Answer {
-		if q.Name == "build.example.test" {
-			return dnsx.Answer{Records: []dnsx.Record{{
-				Name: q.Name + ".", Type: dnsx.TypeA, TTL: time.Minute,
-				Data: netip.MustParseAddr("192.0.2.10").AsSlice(),
-			}}}
-		}
-		return dnsx.Answer{Code: dnsx.RCodeNXDomain}
-	}})
+	zones, err := names()
 	if err != nil {
 		panic(err)
 	}
-	answer, ok := r.Resolve(dnsx.Question{Name: "build.example.test", Type: dnsx.TypeA})
+	answer, ok := zones.Resolve(dnsx.Question{Name: "build.example.test", Type: dnsx.TypeA})
 	ip, _ := netip.AddrFromSlice(answer.Records[0].Data)
 	fmt.Println(ip, ok)
 	// Output: 192.0.2.10 true
+}
+
+func names() (*dnsx.Resolver, error) {
+	zones := new(dnsx.Resolver)
+	err := zones.Update("office", dnsx.Zone{
+		Suffix:   "example.test",
+		OnLookup: answers("build.example.test", netip.MustParseAddr("192.0.2.10")),
+	})
+	return zones, err
+}
+
+func answers(name string, address netip.Addr) func(dnsx.Question) dnsx.Answer {
+	return func(q dnsx.Question) dnsx.Answer {
+		if q.Name != name {
+			return dnsx.Answer{Code: dnsx.RCodeNXDomain}
+		}
+		if q.Type != dnsx.TypeA {
+			return dnsx.Answer{} // the name exists, but has no such record
+		}
+		return dnsx.Answer{Records: []dnsx.Record{
+			{Name: name + ".", Type: dnsx.TypeA, TTL: time.Minute, Data: address.AsSlice()},
+		}}
+	}
+}
+
+func start(ctx context.Context, scope *lifecycle.Scope, zones *dnsx.Resolver) (dnsx.Listener, error) {
+	var none dnsx.Listener
+	system, err := dnsx.NewSystemDNS(dnsx.SystemConfig{Instance: "example-app"})
+	if err != nil {
+		return none, err
+	}
+	if err = system.Sweep(ctx); err != nil { // what a crash left behind
+		return none, err
+	}
+	pool, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[netip.Addr]{Instance: "example-app"})
+	if err != nil {
+		return none, err
+	}
+	listener, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{
+		Scope: scope, Loopbacks: pool, System: system,
+		OnQuery: zones.Handle, OnListen: sockets,
+	})
+	if err != nil {
+		return none, err
+	}
+	if listener.System == nil {
+		return listener, listener.SystemError // it serves, but the system does not ask it
+	}
+	_, err = listener.System.Install(ctx, dnsx.InstallOptions{Suffixes: zones.Suffixes()})
+	return listener, err
+}
+
+func sockets(ctx context.Context, bind netip.AddrPort) (net.PacketConn, net.Listener, error) {
+	var c net.ListenConfig
+	udp, err := c.ListenPacket(ctx, "udp", bind.String())
+	if err != nil {
+		return nil, nil, err
+	}
+	tcp, err := c.Listen(ctx, "tcp", bind.String())
+	return udp, tcp, err // ListenLocal closes sockets that come with an error
 }
 
 // This example needs permission to configure system DNS and bind port 53.
@@ -38,77 +90,30 @@ func ExampleListenLocal() {
 	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { scope.Close(nil); <-scope.Finished() }()
 
-	const instance = "example-app"
-	const suffix = "office.example.test"
-	system, err := dnsx.NewSystemDNS(dnsx.SystemConfig{Instance: instance})
+	zones, err := names()
 	if err != nil {
 		panic(err)
 	}
-	// The application holds an exclusive lock for instance at this point.
-	if sweepErr := system.Sweep(ctx); sweepErr != nil {
-		panic(sweepErr)
-	}
-
-	pool, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[netip.Addr]{Instance: instance})
+	listener, err := start(ctx, scope, zones)
+	defer stop(ctx, listener)
 	if err != nil {
 		panic(err)
-	}
-	var zones dnsx.Resolver
-	if zoneErr := zones.Update(instance, dnsx.Zone{Suffix: suffix}); zoneErr != nil {
-		panic(zoneErr)
-	}
-	listener, err := openExampleListener(scope, pool, system, zones.Handle)
-	if err != nil {
-		panic(err)
-	}
-	defer closeExampleServer(listener.Server)
-	if listener.System != nil {
-		defer closeExampleSystem(ctx, listener.System)
-		installExampleSystem(ctx, listener, suffix)
 	}
 	// Serve until the application shuts down.
 }
 
-func openExampleListener(scope *lifecycle.Scope, pool *dnsx.Loopbacks[netip.Addr], system *dnsx.System, handler dnsx.Handler) (dnsx.Listener, error) {
-	listener, err := dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{
-		Scope: scope, Loopbacks: pool, System: system, OnQuery: handler,
-		OnListen: openExampleSockets,
-	})
-	if err != nil {
-		return listener, fmt.Errorf("start local DNS: %w", err)
-	}
-	return listener, nil
-}
-
-func openExampleSockets(ctx context.Context, bind netip.AddrPort) (net.PacketConn, net.Listener, error) {
-	var sockets net.ListenConfig
-	udp, err := sockets.ListenPacket(ctx, "udp", bind.String())
-	if err != nil {
-		return nil, nil, fmt.Errorf("listen UDP: %w", err)
-	}
-	tcp, err := sockets.Listen(ctx, "tcp", bind.String())
-	if err != nil {
-		return udp, tcp, fmt.Errorf("listen TCP: %w", err) // ListenLocal owns sockets returned with an error.
-	}
-	return udp, tcp, nil
-}
-
-func closeExampleServer(server *dnsx.Server) {
-	if err := server.Close(); err != nil {
-		panic(err)
-	}
-}
-
-func closeExampleSystem(ctx context.Context, system dnsx.SystemDNS) {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+// stop takes the rules back before it ends the listener.
+func stop(ctx context.Context, listener dnsx.Listener) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := system.Close(cleanup); err != nil {
-		panic(err)
+	if listener.System != nil {
+		if err := listener.System.Close(ctx); err != nil {
+			panic(err)
+		}
 	}
-}
-
-func installExampleSystem(ctx context.Context, listener dnsx.Listener, suffix string) {
-	if _, err := listener.System.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix}, Port: listener.Addr.Port()}); err != nil {
-		panic(err)
+	if listener.Server != nil {
+		if err := listener.Server.Close(); err != nil {
+			panic(err)
+		}
 	}
 }
