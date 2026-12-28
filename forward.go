@@ -34,6 +34,9 @@ var (
 type upstreamDial func(context.Context, string, string, string) (net.Conn, error)
 
 type forwarding struct {
+	// A watched source pushes snapshots instead of probing on queries.
+	watch        func(*routeCache)
+	changes      <-chan struct{}
 	lookup       func(context.Context) ([]dnsRoute, error)
 	root, global bool
 }

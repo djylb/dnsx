@@ -12,27 +12,34 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/djylb/tunx/routedrv"
 )
 
 func newSystemDNS(c SystemConfig) (*System, error) {
+	s := new(System)
 	available, probeErr := scopedBackends(c.Instance, canUseResolved(), canUseNM())
 	if c.AllowResolvconf {
 		if path := resolvconfBackend(); path != "" {
 			available = append(available, newResolvconf(c, path))
+		} else if len(available) == 0 {
+			file, err := newResolvFile(c, s.reap)
+			if err != nil {
+				return nil, errors.Join(probeErr, err)
+			}
+			available = append(available, file)
 		}
 	}
 	switch len(available) {
 	case 0:
 		return nil, probeErr
 	case 1:
-		return &System{driver: available[0]}, nil
+		s.driver = available[0]
 	default:
-		return &System{driver: &linuxFallback{available: available}}, nil
+		s.driver = &linuxFallback{available: available}
 	}
+	return s, nil
 }
 
 func scopedBackends(instance string, resolvedInstalled, nmInstalled bool) ([]systemDriver, error) {
@@ -42,11 +49,12 @@ func scopedBackends(instance string, resolvedInstalled, nmInstalled bool) ([]sys
 		return nil, fmt.Errorf("%w: no usable Linux resolver tools", ErrUnavailable)
 	}
 	why := resolvedHere("/proc")
-	if resolvedInstalled && why == "" && usesResolved() {
+	primary := primaryNameserver()
+	if resolvedInstalled && why == "" && resolvedStub(primary) {
 		available = append(available, newLinux(instance))
 	}
 	if nmInstalled {
-		if d := probeNetworkManager(instance, why == ""); d != nil {
+		if d := probeNetworkManager(instance, why == "", primary); d != nil {
 			available = append(available, d)
 		}
 	}
@@ -67,7 +75,7 @@ func hasCommand(name string) bool {
 	return err == nil
 }
 
-func probeNetworkManager(instance string, localResolved bool) *networkManagerDNS {
+func probeNetworkManager(instance string, localResolved bool, primary netip.Addr) *networkManagerDNS {
 	if inNamespace("/proc", "NetworkManager") != "" {
 		return nil
 	}
@@ -76,11 +84,22 @@ func probeNetworkManager(instance string, localResolved bool) *networkManagerDNS
 	if err != nil {
 		return nil
 	}
+	return managedResolver(instance, strings.TrimSpace(string(mode)), localResolved, primary)
+}
+
+func managedResolver(instance, mode string, localResolved bool, primary netip.Addr) *networkManagerDNS {
 	d := newNetworkManager(instance)
-	switch strings.TrimSpace(string(mode)) {
+	switch mode {
 	case `s "dnsmasq"`:
+		if primary.IsValid() && !primary.IsLoopback() {
+			return nil
+		}
 		return d
 	case `s "systemd-resolved"`:
+		// Link settings cannot affect clients reading the upstream list.
+		if !resolvedStub(primary) {
+			return nil
+		}
 		d.useResolved = true
 		if localResolved && hasCommand("resolvectl") {
 			d.resolved = newLinux(instance)
@@ -103,13 +122,17 @@ func resolvconfBackend() string {
 	return path
 }
 
-func usesResolved() bool {
-	servers, err := readNameservers()
-	if err != nil {
-		return false
+func primaryNameserver() netip.Addr {
+	servers, _ := readNameservers()
+	if len(servers) == 0 {
+		return netip.Addr{}
 	}
-	return slices.Contains(servers, netip.AddrFrom4([4]byte{127, 0, 0, 53})) ||
-		slices.Contains(servers, netip.AddrFrom4([4]byte{127, 0, 0, 54}))
+	return servers[0]
+}
+
+func resolvedStub(primary netip.Addr) bool {
+	return primary == netip.AddrFrom4([4]byte{127, 0, 0, 53}) ||
+		primary == netip.AddrFrom4([4]byte{127, 0, 0, 54})
 }
 
 type linuxFallback struct {

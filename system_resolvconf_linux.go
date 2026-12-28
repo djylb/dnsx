@@ -142,6 +142,14 @@ func (r *resolvconfDNS) forwarding() forwarding {
 	return forwarding{root: r.exclusive, global: true, lookup: r.routes}
 }
 
+func serverRoute(servers []netip.Addr, link string) dnsRoute {
+	route := dnsRoute{defaultRoute: true}
+	for _, a := range servers {
+		route.servers = append(route.servers, upstream{link: link, addr: netip.AddrPortFrom(a, dnsPort)})
+	}
+	return route
+}
+
 func (r *resolvconfDNS) routes(ctx context.Context) ([]dnsRoute, error) {
 	data, err := r.run(ctx, nil, "-l")
 	if err != nil {
@@ -157,11 +165,7 @@ func (r *resolvconfDNS) routes(ctx context.Context) ([]dnsRoute, error) {
 		if i := strings.LastIndexByte(link, '.'); i >= 0 {
 			link = link[:i]
 		}
-		route := dnsRoute{defaultRoute: true}
-		for _, a := range nameservers(body) {
-			route.servers = append(route.servers, upstream{link: link, addr: netip.AddrPortFrom(a, dnsPort)})
-		}
-		routes = append(routes, route)
+		routes = append(routes, serverRoute(nameservers(body), link))
 	}
 	return routes, nil
 }

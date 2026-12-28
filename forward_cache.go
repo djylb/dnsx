@@ -44,7 +44,10 @@ type routeRefresh struct {
 // no snapshot, so the first queries share a fresh attempt.
 func (s *System) prepareRoutes(ctx context.Context, f forwarding) *routeCache {
 	c := &routeCache{clock: timeshim.Or(s.clock), lookup: f.lookup, listener: s.addr}
-	if routes, err := c.lookup(ctx); err == nil {
+	if f.watch != nil {
+		c.publish(nil)
+		f.watch(c)
+	} else if routes, err := c.lookup(ctx); err == nil {
 		c.publish(routes)
 	}
 	return c
@@ -68,6 +71,9 @@ func (c *routeCache) publish(routes []dnsRoute) {
 
 // Called with mu held.
 func (c *routeCache) reusable(failed *routeSnapshot) bool {
+	if c.lookup == nil && !c.closed {
+		return true
+	}
 	if failed != nil {
 		return c.latest != failed
 	}

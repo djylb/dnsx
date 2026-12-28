@@ -40,6 +40,10 @@ var ErrRootUnsupported = errors.New("dnsx: root registration unsupported")
 // ErrNoUpstream indicates that no original resolver serves this question.
 var ErrNoUpstream = errors.New("dnsx: no upstream resolver")
 
+// ErrResolvConfConflict means another writer keeps replacing the file or
+// the same file is already in use in a different network namespace.
+var ErrResolvConfConflict = fmt.Errorf("dnsx: resolv.conf managed by another writer: %w", fs.ErrExist)
+
 // ErrOpen reports an operation that requires a closed system DNS adapter.
 var ErrOpen = errors.New("dnsx: system DNS already open")
 
@@ -115,11 +119,10 @@ type SystemConfig struct {
 	// argument is the interface name, empty for unscoped and loopback servers.
 	OnDial   func(ctx context.Context, network, address, link string) (net.Conn, error)
 	Instance string
-	// AllowResolvconf enables an exclusive, machine-wide DNS registration on
-	// Linux when scoped backends are unavailable. The listener then gets every
-	// query, also when only ordinary suffixes are installed. After an unclean
-	// shutdown, run Sweep with the same option before relying on system DNS;
-	// the record it needs survives a reboot.
+	// AllowResolvconf permits machine-wide forwarding on Linux. After
+	// scoped adapters, try resolvconf, then a directly read resolv.conf.
+	// All declined queries go to the original servers. Use the same
+	// option for Sweep after an unclean shutdown.
 	AllowResolvconf bool
 }
 
@@ -244,6 +247,18 @@ func (s *System) Open(ctx context.Context, addr netip.Addr) (netip.Addr, error) 
 	}
 	s.addr = a
 	return a, nil
+}
+
+// ResolvConf returns a notification channel when Open selected direct
+// file management, nil otherwise. On notification, repeat Install to
+// obtain the current error. Ordinary upstream changes are automatic.
+func (s *System) ResolvConf() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.addr.IsValid() {
+		return nil
+	}
+	return s.driver.forwarding().changes
 }
 
 // SupportsRoot reports whether the opened backend can register ".".

@@ -9,12 +9,14 @@ fi
 mkdir -p "$work"
 mount -t tmpfs -o mode=755 tmpfs /run
 mkdir -p /run/dbus /run/systemd/resolve
-mount -t sysfs sysfs /sys
+if [[ "$kind" != file* ]]; then mount -t sysfs sysfs /sys; fi
 ip link set lo up
 if [ "$kind" != nm ]; then
-    ip link add smoke-dummy type dummy
-    ip addr add 192.0.2.253/32 dev smoke-dummy
-    ip link set smoke-dummy up
+    if [[ "$kind" != file* ]]; then
+        ip link add smoke-dummy type dummy
+        ip addr add 192.0.2.253/32 dev smoke-dummy
+        ip link set smoke-dummy up
+    fi
     upstream=$(ip -4 -o addr show lo | awk 'NR==1 {split($4,a,"/");print a[1]}')
 fi
 dbus_pid=''
@@ -25,6 +27,27 @@ cleanup() {
 }
 trap cleanup EXIT
 case "$kind" in
+    file|file-bind|file-link)
+        mount -t tmpfs -o mode=755 tmpfs /etc
+        printf 'hosts: dns\n' >/etc/nsswitch.conf
+        printf 'nameserver %s\noptions rotate ndots:1\n' "$upstream" >"$work/original"
+        case "$kind" in
+            file-bind)
+                cp "$work/original" "$work/servers"
+                touch /etc/resolv.conf
+                mount --bind "$work/servers" /etc/resolv.conf
+                ;;
+            file-link)
+                cp "$work/original" /run/systemd/resolve/resolv.conf
+                ln -s /run/systemd/resolve/resolv.conf /etc/resolv.conf
+                ;;
+            file) cp "$work/original" /etc/resolv.conf ;;
+        esac
+        GODEBUG=netdns=cgo DNSX_LINUX_BACKEND=file "${DNSX_TEST_BINARY:?test binary required}" -test.v -test.run '^Test(NativeLinuxBackend|ResolverFile.*)$' -test.timeout=28s
+        cmp "$work/original" /etc/resolv.conf
+        if [ "$kind" = file-link ]; then test -L /etc/resolv.conf; fi
+        exit 0
+        ;;
     resolved)
         mkdir -p /run/systemd/resolved.conf.d
         printf '[Resolve]\nDNS=%s\nFallbackDNS=\n' "$upstream" >/run/systemd/resolved.conf.d/dnsx.conf
@@ -71,7 +94,7 @@ CONF
         export PATH="$root/sbin:$PATH"
         mount --bind "$root/etc/resolvconf" /etc/resolvconf
         mkdir -p "$work/lib-up" "$work/lib-work"
-        mount -t overlay overlay -o lowerdir=/usr/lib,upperdir="$work/lib-up",workdir="$work/lib-work" /usr/lib
+        mount -t overlay overlay -o "lowerdir=/usr/lib,upperdir=$work/lib-up,workdir=$work/lib-work" /usr/lib
         cp -r "$root/lib/resolvconf" /lib/
         mkdir -p /run/resolvconf
         touch /run/resolvconf/enable-updates

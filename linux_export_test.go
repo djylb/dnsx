@@ -41,6 +41,8 @@ func LinuxBackendName(system *System) string {
 		return "resolved"
 	case *networkManagerDNS:
 		return "nm"
+	case *resolvFile:
+		return "file"
 	case *resolvconfDNS:
 		return "resolvconf"
 	default:

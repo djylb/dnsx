@@ -24,8 +24,8 @@ know the names, a `net.Resolver` with a custom `Dial` needs no system change.
 What it takes care of:
 
 - **The system's own mechanism.** systemd-resolved, NetworkManager, resolver
-  files and the dynamic store on macOS, NRPT rules on Windows; resolvconf if you
-  allow it.
+  files and the dynamic store on macOS, NRPT rules on Windows. On Linux,
+  `AllowResolvconf` also enables resolvconf and direct file registration.
 - **Cleaning up.** `Close` takes the rules back, and `Sweep` removes those of a
   process that crashed.
 - **Other programs.** `Install` reports rules that compete for the same names.
@@ -109,6 +109,20 @@ func register(ctx context.Context, listener dnsx.Listener, suffixes []string) er
 	return nil
 }
 ```
+
+## Direct file registration on Linux
+
+With `AllowResolvconf`, a system that reads servers directly from
+`/etc/resolv.conf` can use your listener even without a DNS manager.
+The listener handles your zones and forwards other questions using `OnDial`.
+The adapter keeps the original servers after the listener for failover and
+disables rotation until withdrawal. The musl resolver queries servers in parallel,
+so original servers can receive private names and answer before the listener.
+
+Call `Sweep` before opening the listener and during removal. The adapter
+follows changes to the file while registered. If `System.ResolvConf()`
+signals a problem, repeat `Install` to read the error.
+`ErrResolvConfConflict` means another writer controls the file.
 
 ## Good to know
 
