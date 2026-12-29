@@ -33,7 +33,10 @@ type FieldError struct {
 	Field string
 }
 
+// Error identifies the field and describes its validation failure.
 func (e *FieldError) Error() string { return "dnsx: " + e.Field + ": " + e.Err.Error() }
+
+// Unwrap returns the cause of the validation failure.
 func (e *FieldError) Unwrap() error { return e.Err }
 
 // Is reports whether target is ErrInvalid.
@@ -45,6 +48,7 @@ var ErrClosed = errors.New("dnsx: closed")
 // Errors contains the configuration errors found in one validation pass.
 type Errors []*FieldError
 
+// Error lists the fields and their failures in validation order.
 func (es Errors) Error() string {
 	var b strings.Builder
 	b.WriteString("dnsx: ")
@@ -59,6 +63,7 @@ func (es Errors) Error() string {
 	return b.String()
 }
 
+// Unwrap returns the individual field errors in validation order.
 func (es Errors) Unwrap() []error {
 	out := make([]error, len(es))
 	for i, e := range es {

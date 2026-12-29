@@ -126,8 +126,10 @@ signals a problem, repeat `Install` to read the error.
 
 ## Good to know
 
-- Changing system DNS and listening on port 53 need administrator rights.
-- At the end, close the system adapter first and the listener after it.
+- Changing system DNS usually requires administrator rights. Depending on the
+  system, binding port 53 may also require privileges.
+- Close the system adapter before the listener. If `Close` fails, keep the
+  listener running and retry while registrations may still be active.
 - To receive every query, install the suffix `.` where `SupportsRoot` says yes.
   Then answer all names of your zones yourself, also those that do not exist, or
   they go to the original servers.

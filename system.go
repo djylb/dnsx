@@ -126,7 +126,7 @@ type SystemConfig struct {
 	AllowResolvconf bool
 }
 
-// System is the operating system's resolver adapter.
+// System is the operating system's resolver adapter. Create it with [NewSystemDNS].
 type System struct {
 	driver  systemDriver
 	clock   timeshim.Clock
@@ -361,7 +361,8 @@ func (s *System) stopForwarding() {
 	}
 }
 
-// Close releases registrations and resources, and can be retried on error.
+// Close releases registrations and resources. It does nothing if already closed.
+// On error, registrations may still be active. Keep the listener running and retry Close.
 func (s *System) Close(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

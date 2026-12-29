@@ -39,6 +39,7 @@ const (
 	TypeSRV   Type = 33
 )
 
+// String returns the record mnemonic or TYPE followed by the decimal code.
 func (t Type) String() string {
 	typeNames := [...]string{
 		TypeA:     "A",
