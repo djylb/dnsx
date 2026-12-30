@@ -1,16 +1,12 @@
 package dnsx_test
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -38,7 +34,7 @@ func TestWindowsNRPTLifecycle(t *testing.T) {
 	staleRules := append(append([]testNRPTRule(nil), foreign...), stale)
 	fake := testNRPT{t: t, rules: staleRules}
 	policy := true
-	system := dnsx.NewNRPTTestSystem(instance, func() bool { return policy }, fake.run)
+	system := dnsx.NewNRPTTestSystem(instance, func() bool { return policy }, fake.read, fake.add, fake.remove, fake.refresh)
 
 	if err := system.Sweep(ctx); err != nil {
 		t.Fatal(err)
@@ -99,7 +95,7 @@ func checkNRPTPolicy(t *testing.T, fake *testNRPT, install func(...string) error
 		t.Fatalf("Install under GPO = %v", err)
 	}
 	if fake.calls != calls {
-		t.Fatal("Install under GPO invoked PowerShell")
+		t.Fatal("Install under GPO modified local rules")
 	}
 }
 
@@ -143,18 +139,14 @@ func checkFailedNRPTReplacement(t *testing.T, fake *testNRPT, install func(...st
 	}
 }
 
-type testNRPTRule struct {
-	Name        string   `json:"name"`
-	Comment     string   `json:"comment"`
-	Namespace   []string `json:"namespace"`
-	NameServers []string `json:"nameServers"`
-}
+type testNRPTRule = dnsx.NRPTTestRule
 
 type testNRPT struct {
-	t     *testing.T
-	fail  string
-	rules []testNRPTRule
-	calls int
+	t             *testing.T
+	fail          string
+	rules         []testNRPTRule
+	calls         int
+	notifications int
 }
 
 func (f *testNRPT) checkRules(want []testNRPTRule) {
@@ -164,59 +156,65 @@ func (f *testNRPT) checkRules(want []testNRPTRule) {
 	}
 }
 
-func (f *testNRPT) run(ctx context.Context, environ []string) ([]byte, error) {
-	f.t.Helper()
+func (f *testNRPT) read(ctx context.Context) ([]testNRPTRule, error) {
 	f.calls++
-	state, err := json.Marshal(f.rules)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", nrptFixture)
-	cmd.Env = append(cmd.Environ(), environ...)
-	cmd.Env = append(cmd.Env,
-		"DNSX_FIXTURE_RULES="+string(state),
-		"DNSX_FIXTURE_FAILURE="+f.fail,
-		"DNSX_FIXTURE_CALLS="+strconv.Itoa(f.calls),
-	)
-	f.fail = ""
-	out, err := cmd.Output()
-	output, encodedRules, ok := bytes.Cut(out, []byte("rules:"))
-	if !ok {
-		f.t.Fatalf("PowerShell substitute did not report rules: %s (%v)", out, err)
-	}
-	// Decode into fresh storage so assertions retain their original snapshots.
-	var rules []testNRPTRule
-	if decodeErr := json.Unmarshal(bytes.TrimSpace(encodedRules), &rules); decodeErr != nil {
-		f.t.Fatalf("decoding PowerShell substitute rules: %v\n%s", decodeErr, out)
-	}
-	f.rules = rules
-	if err != nil {
-		return output, fmt.Errorf("run PowerShell fixture: %w", err)
-	}
-	return output, nil
+	return slices.Clone(f.rules), ctx.Err()
 }
 
-// Shadow every DNS cmdlet used by the production script and prevent autoloading.
-const nrptFixture = `
-$ErrorActionPreference='Stop'
-$PSModuleAutoLoadingPreference='None'
-Import-Module Microsoft.PowerShell.Utility
-$rules=@((ConvertFrom-Json -InputObject $env:DNSX_FIXTURE_RULES) | ForEach-Object { $_ })
-$failure=$env:DNSX_FIXTURE_FAILURE
-function Get-DnsClientNrptRule { $rules }
-function Add-LocalRule([string[]]$Namespace, [string]$Server, [string]$Comment) {
-    if ($failure -eq 'add') { throw 'injected add failure' }
-    $script:rules += [pscustomobject]@{ Name=('added-'+$env:DNSX_FIXTURE_CALLS); Comment=$Comment; Namespace=$Namespace; NameServers=@($Server) }
+func (f *testNRPT) add(rule testNRPTRule) error {
+	if f.fail == "add" {
+		f.fail = ""
+		return errors.New("injected add failure")
+	}
+	rule.Name = fmt.Sprintf("added-%d", f.calls)
+	f.rules = append(slices.Clone(f.rules), rule)
+	return nil
 }
-function Remove-DnsClientNrptRule([string]$Name, [switch]$Force) {
-    if ($failure -eq 'remove') { throw 'injected remove failure' }
-    $script:rules=@($rules | Where-Object Name -ne $Name)
+
+func (f *testNRPT) remove(rule testNRPTRule) error {
+	if f.fail == "remove" {
+		f.fail = ""
+		return errors.New("injected remove failure")
+	}
+	f.rules = slices.DeleteFunc(slices.Clone(f.rules), func(r testNRPTRule) bool { return r.Name == rule.Name })
+	return nil
 }
-function Clear-DnsClientCache {}
-try {
-` + dnsx.NRPTUpdateScript + `
+
+func (f *testNRPT) refresh() error {
+	f.notifications++
+	if f.fail == "refresh" {
+		f.fail = ""
+		return errors.New("injected refresh failure")
+	}
+	return nil
 }
-catch { $failed=$true; [Console]::WriteLine($_.Exception.Message) }
-[Console]::WriteLine('rules:' + (ConvertTo-Json -InputObject @($rules) -Compress))
-if ($failed) { exit 1 }
-`
+
+// A failed notification must not release the claim. Even when deletion
+// succeeded, the next Close must still notify the resolver.
+func TestNRPTCloseNotification(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fake := testNRPT{t: t}
+	system := dnsx.NewNRPTTestSystem("notification", func() bool { return false }, fake.read, fake.add, fake.remove, fake.refresh)
+	if _, err := system.Open(ctx, netip.MustParseAddr("127.100.0.4")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := system.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{"notify.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	fake.fail = "refresh"
+	if err := system.Close(ctx); err == nil || len(fake.rules) != 0 {
+		t.Fatal("notification failure lost", err)
+	}
+	if err := system.Sweep(ctx); !errors.Is(err, dnsx.ErrOpen) {
+		t.Fatal("claim released", err)
+	}
+	if err := system.Close(ctx); err != nil || fake.notifications != 3 {
+		t.Fatal("pending notification lost", err, fake.notifications)
+	}
+}

@@ -1,7 +1,9 @@
 package dnsx_test
 
 import (
+	"crypto/rand"
 	"errors"
+	"net/netip"
 	"testing"
 
 	"github.com/djylb/dnsx"
@@ -22,19 +24,24 @@ func TestNRPTSupported(t *testing.T) {
 	}
 }
 
-// PowerShell's piped errors are in the console code page: GBK (936)
-// bytes decode to the text, UTF-8 stays as it is.
-func TestConsoleText(t *testing.T) {
-	t.Parallel()
-	const want = "\u65e0\u6cd5"           // "cannot" in Chinese
-	gbk := []byte{0xce, 0xde, 0xb7, 0xa8} // want in GBK
-	if got := dnsx.ConsoleText(gbk, 936); got != want {
-		t.Errorf("936: %q", got)
+// Discovery and shutdown must not depend on launching a command interpreter.
+//
+//nolint:paralleltest // PATH is process-wide.
+func TestNRPTWithoutPowerShell(t *testing.T) {
+	cfg := dnsx.SystemConfig{Instance: rand.Text()}
+	system, err := dnsx.NewSystemDNS(cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := dnsx.ConsoleText([]byte(want), 65001); got != want {
-		t.Errorf("utf-8: %q", got)
+	if _, err = system.Open(t.Context(), netip.MustParseAddr("127.100.0.5")); err != nil {
+		t.Fatal(err)
 	}
-	if got := dnsx.ConsoleText(nil, 936); got != "" {
-		t.Errorf("empty: %q", got)
+	// Even an instance with no active suffixes must check for old rules.
+	t.Setenv("PATH", t.TempDir())
+	if err = system.Close(t.Context()); err != nil {
+		t.Error(err)
+	}
+	if _, err = dnsx.NewSystemDNS(cfg); err != nil {
+		t.Error(err)
 	}
 }

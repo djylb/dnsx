@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -19,8 +20,8 @@ func TestNRPTReap(t *testing.T) {
 		list: func(context.Context) ([]string, error) {
 			return []string{ownTag, liveTag, deadTag, deadTag + "-other", "manual"}, nil
 		},
-		run: func(_ context.Context, update nrptUpdate) ([]byte, error) {
-			if !claims[update.tag] || update.names != "" || update.server != "" {
+		run: func(_ context.Context, update nrptUpdate) ([]nrptRule, error) {
+			if !claims[update.tag] || len(update.names) != 0 || update.server != "" {
 				t.Fatalf("unexpected update %+v with claims %v", update, claims)
 			}
 			removed = append(removed, update.tag)
@@ -43,17 +44,18 @@ func TestNRPTRootStops(t *testing.T) {
 				lookup: func(context.Context) ([]dnsRoute, error) { return nil, nil },
 				tag:    ownTag, hasPolicy: func() bool { return policy },
 				list: func(context.Context) ([]string, error) { return []string{ownTag}, nil },
-				run: func(_ context.Context, u nrptUpdate) ([]byte, error) {
+				run: func(_ context.Context, u nrptUpdate) ([]nrptRule, error) {
 					if u.tag != ownTag {
 						t.Fatal(u)
 					}
-					if u.names != "" {
-						rules = append(rules, u.names)
+					names := strings.Join(u.names, ",")
+					if names != "" {
+						rules = append(rules, names)
 						step()
 					}
-					rules = slices.DeleteFunc(rules, func(rule string) bool { return rule != u.names })
+					rules = slices.DeleteFunc(rules, func(rule string) bool { return rule != names })
 					step()
-					return []byte("manual\t.zone\nmanual\t.\n"), nil
+					return []nrptRule{{Name: "manual", Namespace: []string{".zone", "."}}}, nil
 				},
 			}
 		}
@@ -108,5 +110,51 @@ func TestReadAdapterRoutes(t *testing.T) {
 				t.Fatal(routes)
 			}
 		}
+	}
+}
+
+// The tag claim covers enumeration and withdrawal. Duplicate, incomplete,
+// or reordered entries may outlive a process, but foreign entries must survive.
+func TestNRPTStoreRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const comment = "dnsx:" + ownTag
+	live := nrptRule{Name: "live", Comment: "dnsx:" + liveTag}
+	foreign := nrptRule{Name: "手动", Comment: comment + "-extra"}
+	kept := nrptRule{Name: "first", Comment: comment, Namespace: []string{".z.example", ".a.example"}, NameServers: []string{"127.100.0.2"}}
+	duplicate := kept
+	duplicate.Name = "second"
+	rules := []nrptRule{live, foreign, {Name: "incomplete", Comment: comment}, kept, duplicate}
+	claims := fakeClaims{liveTag: true}
+	changes := 0
+	store := nrptStore{
+		read: func(ctx context.Context) ([]nrptRule, error) { return slices.Clone(rules), ctx.Err() },
+		add:  func(nrptRule) error { t.Fatal("replaced equivalent rule"); return nil },
+		remove: func(r nrptRule) error {
+			if !claims[ownTag] || r.Comment != comment {
+				t.Fatalf("unexpected removal: %v", r)
+			}
+			rules = slices.DeleteFunc(rules, func(x nrptRule) bool { return x.Name == r.Name })
+			return nil
+		},
+		refresh: func() error { changes++; return nil },
+	}
+	driver := &windowsDNS{tag: ownTag, list: store.list, run: store.run}
+	claims[ownTag] = true
+	update := nrptUpdate{tag: ownTag, names: []string{".a.example", ".z.example"}, server: "127.100.0.2"}
+	for range 2 {
+		if _, err := store.run(ctx, update); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(rules) != 3 || rules[2].Name != kept.Name || changes != 1 {
+		t.Fatal(rules, changes)
+	}
+	delete(claims, ownTag)
+	for range 2 {
+		claims.sweep(t, driver)
+	}
+	if len(rules) != 2 || rules[0].Name != live.Name || rules[1].Name != foreign.Name || changes != 2 {
+		t.Fatal(rules, changes)
 	}
 }
