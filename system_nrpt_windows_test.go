@@ -204,9 +204,9 @@ Import-Module Microsoft.PowerShell.Utility
 $rules=@((ConvertFrom-Json -InputObject $env:DNSX_FIXTURE_RULES) | ForEach-Object { $_ })
 $failure=$env:DNSX_FIXTURE_FAILURE
 function Get-DnsClientNrptRule { $rules }
-function Add-DnsClientNrptRule([string[]]$Namespace, [string[]]$NameServers, [string]$Comment) {
+function Add-LocalRule([string[]]$Namespace, [string]$Server, [string]$Comment) {
     if ($failure -eq 'add') { throw 'injected add failure' }
-    $script:rules += [pscustomobject]@{ Name=('added-'+$env:DNSX_FIXTURE_CALLS); Comment=$Comment; Namespace=$Namespace; NameServers=$NameServers }
+    $script:rules += [pscustomobject]@{ Name=('added-'+$env:DNSX_FIXTURE_CALLS); Comment=$Comment; Namespace=$Namespace; NameServers=@($Server) }
 }
 function Remove-DnsClientNrptRule([string]$Name, [switch]$Force) {
     if ($failure -eq 'remove') { throw 'injected remove failure' }

@@ -181,6 +181,30 @@ func (u nrptUpdate) environ() []string {
 	}
 }
 
+// Add-DnsClientNrptRule always creates a persistent key. Write its version 2
+// generic DNS server rule in a volatile child of the local policy store.
+const addNRPTScript = `
+function Add-LocalRule([string[]]$Namespace, [string]$Server, [string]$Comment) {
+    $store=[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig')
+    try {
+        $id=[guid]::NewGuid().ToString('B')
+        $key=$store.CreateSubKey($id, [Microsoft.Win32.RegistryKeyPermissionCheck]::Default, [Microsoft.Win32.RegistryOptions]::Volatile)
+        try {
+            try {
+                $key.SetValue('Comment', $Comment)
+                $key.SetValue('Name', $Namespace, [Microsoft.Win32.RegistryValueKind]::MultiString)
+                $key.SetValue('GenericDNSServers', $Server)
+                $key.SetValue('ConfigOptions', 8)
+                $key.SetValue('Version', 2)
+            } finally { $key.Dispose() }
+        } catch {
+            $store.DeleteSubKey($id)
+            throw
+        }
+    } finally { $store.Dispose() }
+}
+`
+
 // Reuse an existing match on rollback. Publish a new rule before retiring
 // obsolete rules, so a failed add leaves them in place. Pass values separately
 // from the script so PowerShell never interprets them as code.
@@ -194,7 +218,7 @@ if ($env:DNSX_NRPT_NAMES) {
     $ns=($names | Sort-Object) -join ','
     $match=$owned | Where-Object { (($_.Namespace | Sort-Object) -join ',') -eq $ns -and ($_.NameServers -join ',') -eq $server } | Select-Object -First 1
     if ($null -eq $match) {
-        Add-DnsClientNrptRule -Namespace $names -NameServers $server -Comment $comment
+        Add-LocalRule -Namespace $names -Server $server -Comment $comment
     } else {
         $owned=@($owned | Where-Object Name -ne $match.Name)
     }
@@ -216,7 +240,7 @@ if ($env:DNSX_NRPT_NAMES) {
 `
 
 func runNRPT(ctx context.Context, update nrptUpdate) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", updateNRPTScript)
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", addNRPTScript+updateNRPTScript)
 	cmd.Env = append(cmd.Environ(), update.environ()...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
