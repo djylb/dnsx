@@ -129,8 +129,8 @@ func (w *windowsDNS) Close(ctx context.Context) error {
 }
 
 type nrptUpdate struct {
-	names       []string
 	tag, server string
+	names       []string
 }
 
 // policyRules reports whether group policy controls NRPT. The DNS client

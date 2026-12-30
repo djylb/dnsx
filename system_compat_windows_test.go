@@ -25,8 +25,6 @@ func TestNRPTSupported(t *testing.T) {
 }
 
 // Discovery and shutdown must not depend on launching a command interpreter.
-//
-//nolint:paralleltest // PATH is process-wide.
 func TestNRPTWithoutPowerShell(t *testing.T) {
 	cfg := dnsx.SystemConfig{Instance: rand.Text()}
 	system, err := dnsx.NewSystemDNS(cfg)

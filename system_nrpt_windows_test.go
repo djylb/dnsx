@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -129,7 +130,7 @@ func checkFailedNRPTReplacement(t *testing.T, fake *testNRPT, install func(...st
 		fake.fail = failure
 		calls := fake.calls
 		err := install("replacement.example")
-		if err == nil || !strings.Contains(err.Error(), "injected "+failure+" failure") || fake.fail != "" {
+		if !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "injected "+failure+" failure") || fake.fail != "" {
 			t.Fatalf("Install with failed %s = %v", failure, err)
 		}
 		if fake.calls != calls+2 {
@@ -164,7 +165,7 @@ func (f *testNRPT) read(ctx context.Context) ([]testNRPTRule, error) {
 func (f *testNRPT) add(rule testNRPTRule) error {
 	if f.fail == "add" {
 		f.fail = ""
-		return errors.New("injected add failure")
+		return fmt.Errorf("injected add failure: %w", fs.ErrPermission)
 	}
 	rule.Name = fmt.Sprintf("added-%d", f.calls)
 	f.rules = append(slices.Clone(f.rules), rule)
@@ -174,7 +175,7 @@ func (f *testNRPT) add(rule testNRPTRule) error {
 func (f *testNRPT) remove(rule testNRPTRule) error {
 	if f.fail == "remove" {
 		f.fail = ""
-		return errors.New("injected remove failure")
+		return fmt.Errorf("injected remove failure: %w", fs.ErrPermission)
 	}
 	f.rules = slices.DeleteFunc(slices.Clone(f.rules), func(r testNRPTRule) bool { return r.Name == rule.Name })
 	return nil
@@ -184,7 +185,7 @@ func (f *testNRPT) refresh() error {
 	f.notifications++
 	if f.fail == "refresh" {
 		f.fail = ""
-		return errors.New("injected refresh failure")
+		return fmt.Errorf("injected refresh failure: %w", fs.ErrPermission)
 	}
 	return nil
 }
@@ -208,7 +209,7 @@ func TestNRPTCloseNotification(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake.fail = "refresh"
-	if err := system.Close(ctx); err == nil || len(fake.rules) != 0 {
+	if err := system.Close(ctx); !errors.Is(err, fs.ErrPermission) || len(fake.rules) != 0 {
 		t.Fatal("notification failure lost", err)
 	}
 	if err := system.Sweep(ctx); !errors.Is(err, dnsx.ErrOpen) {

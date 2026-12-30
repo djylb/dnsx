@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	ownTag  = "0123456789"
-	deadTag = "aa6f7c00fc"
-	liveTag = "abcdef1234"
+	ownTag      = "0123456789"
+	deadTag     = "aa6f7c00fc"
+	liveTag     = "abcdef1234"
+	manualEntry = "manual"
 )
 
 type fakeClaims map[string]bool
@@ -94,12 +95,12 @@ func TestResolverFilesReap(t *testing.T) {
 	d := newResolverFiles(dir, resolverMarker+ownTag)
 	claims := fakeClaims{liveTag: true}
 	for name, first := range map[string]string{
-		ownFile:   d.mark,
-		deadFile:  resolverMarker + deadTag,
-		"live":    resolverMarker + liveTag,
-		"similar": resolverMarker + deadTag + "extra",
-		"upper":   resolverMarker + strings.ToUpper(deadTag),
-		"manual":  "# manual\n" + resolverMarker + deadTag,
+		ownFile:     d.mark,
+		deadFile:    resolverMarker + deadTag,
+		"live":      resolverMarker + liveTag,
+		"similar":   resolverMarker + deadTag + "extra",
+		"upper":     resolverMarker + strings.ToUpper(deadTag),
+		manualEntry: "# " + manualEntry + "\n" + resolverMarker + deadTag,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(first+"\nnameserver 127.0.0.1\n"), 0o600); err != nil {
 			t.Fatal(err)

@@ -18,7 +18,7 @@ func TestNRPTReap(t *testing.T) {
 		lookup: func(context.Context) ([]dnsRoute, error) { return nil, nil },
 		tag:    ownTag,
 		list: func(context.Context) ([]string, error) {
-			return []string{ownTag, liveTag, deadTag, deadTag + "-other", "manual"}, nil
+			return []string{ownTag, liveTag, deadTag, deadTag + "-other", manualEntry}, nil
 		},
 		run: func(_ context.Context, update nrptUpdate) ([]nrptRule, error) {
 			if !claims[update.tag] || len(update.names) != 0 || update.server != "" {
@@ -55,7 +55,7 @@ func TestNRPTRootStops(t *testing.T) {
 					}
 					rules = slices.DeleteFunc(rules, func(rule string) bool { return rule != names })
 					step()
-					return []nrptRule{{Name: "manual", Namespace: []string{".zone", "."}}}, nil
+					return []nrptRule{{Name: manualEntry, Namespace: []string{".zone", "."}}}, nil
 				},
 			}
 		}
@@ -120,7 +120,7 @@ func TestNRPTStoreRecovery(t *testing.T) {
 	ctx := t.Context()
 	const comment = "dnsx:" + ownTag
 	live := nrptRule{Name: "live", Comment: "dnsx:" + liveTag}
-	foreign := nrptRule{Name: "手动", Comment: comment + "-extra"}
+	foreign := nrptRule{Name: "foreign", Comment: comment + "-extra"}
 	kept := nrptRule{Name: "first", Comment: comment, Namespace: []string{".z.example", ".a.example"}, NameServers: []string{"127.100.0.2"}}
 	duplicate := kept
 	duplicate.Name = "second"
@@ -147,14 +147,21 @@ func TestNRPTStoreRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(rules) != 3 || rules[2].Name != kept.Name || changes != 1 {
-		t.Fatal(rules, changes)
-	}
+	checkNRPTRecovery(t, rules, changes, 1, live.Name, foreign.Name, kept.Name)
 	delete(claims, ownTag)
 	for range 2 {
 		claims.sweep(t, driver)
 	}
-	if len(rules) != 2 || rules[0].Name != live.Name || rules[1].Name != foreign.Name || changes != 2 {
-		t.Fatal(rules, changes)
+	checkNRPTRecovery(t, rules, changes, 2, live.Name, foreign.Name)
+}
+
+func checkNRPTRecovery(t *testing.T, rules []nrptRule, changes, wantChanges int, wantNames ...string) {
+	t.Helper()
+	names := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		names = append(names, rule.Name)
+	}
+	if !slices.Equal(names, wantNames) || changes != wantChanges {
+		t.Fatalf("rules = %v, notifications = %d, want %v and %d", names, changes, wantNames, wantChanges)
 	}
 }
