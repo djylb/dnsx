@@ -255,7 +255,7 @@ func serviceRoute(section string) dnsRoute {
 		switch field {
 		case "domain":
 			route.domains = append(route.domains, systemDomain(value))
-		case "nameserver":
+		case serverField:
 			if a, err := netip.ParseAddr(value); err == nil {
 				servers = append(servers, a)
 			}

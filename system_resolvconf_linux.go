@@ -63,7 +63,7 @@ func nameservers(b string) []netip.Addr {
 	var out []netip.Addr
 	for line := range strings.SplitSeq(b, "\n") {
 		parts := strings.Fields(line)
-		if len(parts) > 1 && parts[0] == "nameserver" {
+		if len(parts) > 1 && parts[0] == serverField {
 			if a, err := netip.ParseAddr(parts[1]); err == nil {
 				out = append(out, a.Unmap())
 			}

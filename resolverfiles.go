@@ -20,6 +20,9 @@ import (
 const resolverFileMode = 0o644
 const resolverMarker = "# dnsx:"
 
+// serverField names a server in resolver files and in the lists of the system.
+const serverField = "nameserver"
+
 // resolverFiles implements platforms that read per-suffix resolver files.
 type resolverFiles struct {
 	store  *dynamicStore
@@ -71,8 +74,8 @@ func (d *resolverFiles) Install(ctx context.Context, suffixes []string) ([]Overl
 		if err = d.store.update(ctx, strings.TrimPrefix(d.mark, resolverMarker), root); err != nil {
 			return nil, err
 		}
-		services, err := d.store.overlaps(ctx, suffixes, own)
-		if err != nil {
+		var services []Overlap
+		if services, err = d.store.overlaps(ctx, suffixes, own); err != nil {
 			return nil, err
 		}
 		report = append(report, services...)
@@ -280,7 +283,7 @@ func namedListener(entry string) netip.AddrPort {
 	for line := range strings.Lines(entry) {
 		field, value, _ := strings.Cut(strings.TrimSpace(line), " ")
 		switch field {
-		case "nameserver":
+		case serverField:
 			addr, _ = netip.ParseAddr(value)
 		case "port":
 			if n, err := strconv.ParseUint(value, 10, 16); err == nil {
