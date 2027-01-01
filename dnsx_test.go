@@ -170,7 +170,7 @@ func TestResolverFilesConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"new.test", foreignSuffix}})
-	if err != nil || len(report) != 1 || report[0] != (dnsx.Overlap{Suffix: foreignSuffix, Other: foreign, Domain: foreignSuffix}) {
+	if err != nil || len(report) != 1 || report[0] != (dnsx.Overlap{Suffix: foreignSuffix, Other: foreign, Domain: foreignSuffix, Held: true}) {
 		t.Fatal(report, err)
 	}
 	if files := fileNames(t, dir); !slices.Equal(files, []string{"new.test", foreignSuffix}) {

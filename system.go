@@ -79,12 +79,13 @@ type SystemDNS interface {
 // Overlap reports a competing registration for a requested suffix: another link
 // with the domain on Linux, on Windows an NRPT rule for the same or a more
 // specific name, and on macOS a service with the domain or the resolver file of
-// another program. The rules are installed all the same, except for a suffix
-// with such a file: it stays with the other program.
+// another program. The rules are installed all the same, except when Held.
 type Overlap struct {
 	Suffix string // Normalized requested suffix.
 	Other  string // Link name, server, NRPT rule name or path of the file.
 	Domain string // Competing suffix.
+	// Held: the suffix stays with the other program and is not installed.
+	Held bool
 }
 
 // InstallOptions describes the listener and suffixes to register.

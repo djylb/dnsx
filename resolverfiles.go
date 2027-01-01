@@ -93,7 +93,7 @@ func (d *resolverFiles) installFiles(ctx context.Context, suffixes []string) ([]
 		}
 		if !free {
 			// The others work without it.
-			report = append(report, Overlap{Suffix: suffix, Other: filepath.Join(d.dir, suffix), Domain: suffix})
+			report = append(report, Overlap{Suffix: suffix, Other: filepath.Join(d.dir, suffix), Domain: suffix, Held: true})
 		}
 	}
 	return report, nil

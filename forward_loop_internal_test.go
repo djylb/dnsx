@@ -359,6 +359,41 @@ func TestForwardLoopEnds(t *testing.T) {
 	}, defaultRoutes(server)...)
 }
 
+// A change of the network that leaves the DNS settings alone ends the pause too.
+func TestForwardLoopRecheck(t *testing.T) {
+	t.Parallel()
+	server := forwardServer(2)
+	var fixed atomic.Bool
+	program := func(n *loopNet) func(context.Context, []byte) []byte {
+		loop, answer := back(".", time.Millisecond)(n), answers(0)(n)
+		return func(ctx context.Context, q []byte) []byte {
+			if fixed.Load() {
+				return answer(ctx, q)
+			}
+			return loop(ctx, q)
+		}
+	}
+	runLoopNet(t, map[upstream]loopProgram{server: program}, func(t *testing.T, n *loopNet) {
+		t.Helper()
+		if _, err := n.ask(t, loopName); !errors.Is(err, ErrForwardLoop) {
+			t.Fatal(err)
+		}
+		n.Recheck()
+		synctest.Wait()
+		if _, err := n.ask(t, loopName); !errors.Is(err, ErrForwardLoop) || len(n.Loops()) == 0 {
+			t.Fatal("still there", err, n.Loops())
+		}
+		fixed.Store(true)
+		n.Recheck()
+		if loops := n.Loops(); len(loops) != 0 {
+			t.Fatal(loops)
+		}
+		if _, err := n.ask(t, loopName); err != nil {
+			t.Fatal(err)
+		}
+	}, defaultRoutes(server)...)
+}
+
 func TestProbeName(t *testing.T) {
 	t.Parallel()
 	if got := probeSuffixes("a.b.c.d.e.f"); !slices.Equal(got, []string{"a.b.c.d.e.f", "c.d.e.f", "d.e.f", "e.f", "f", "."}) {

@@ -66,7 +66,11 @@ resolver #1
 		t.Fatal(err)
 	}
 	got, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{held, shared, free, "."}, Port: 5300})
-	want := []Overlap{{".", "vpn9", "."}, {held, filepath.Join(dir, held), held}, {shared, "vpn9", shared}}
+	want := []Overlap{
+		{Suffix: ".", Other: "vpn9", Domain: "."},
+		{Suffix: held, Other: filepath.Join(dir, held), Domain: held, Held: true},
+		{Suffix: shared, Other: "vpn9", Domain: shared},
+	}
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("%+v, %v", got, err)
 	}

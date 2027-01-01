@@ -138,17 +138,58 @@ func sameRoute(a, b dnsRoute) bool {
 // Always publish a new identity, even on an unchanged refresh. Queries
 // that failed using the previous snapshot can reuse this probe.
 func (c *routeCache) publish(routes []dnsRoute) {
-	var order *serverOrder
+	order := c.newOrder()
 	if c.latest != nil && slices.EqualFunc(c.latest.routes, routes, sameRoute) {
 		order = c.latest.order
-	} else {
-		order = &serverOrder{clock: c.clock, failed: make(map[upstream]time.Time), loops: newLoopGuard(c.clock)}
 	}
 	lifetime := routeLifetime
 	if c.followed {
 		lifetime = followedLifetime
 	}
 	c.latest = &routeSnapshot{routes: routes, expires: c.clock.Now().Add(lifetime), order: order}
+}
+
+func (c *routeCache) newOrder() *serverOrder {
+	return &serverOrder{clock: c.clock, failed: make(map[upstream]time.Time), loops: newLoopGuard(c.clock)}
+}
+
+// Recheck forgets which upstreams failed or forwarded back here, and reads
+// them again in the background. Call it when the network changed: the system
+// reports only changes of its DNS settings.
+func (s *System) Recheck() {
+	if f := s.active.Load(); f != nil {
+		f.recheck()
+	}
+}
+
+func (c *routeCache) recheck() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if c.latest != nil {
+		fresh := *c.latest
+		fresh.order = c.newOrder()
+		c.latest = &fresh
+	}
+	if c.lookup == nil {
+		return // the backend publishes its changes
+	}
+	before := c.pending
+	c.spawn(func(ctx context.Context) {
+		if before != nil { // it may have read what was there before
+			select {
+			case <-ctx.Done():
+				return
+			case <-before.done:
+			}
+		}
+		c.mu.Lock()
+		current := c.latest
+		c.mu.Unlock()
+		_, _ = c.snapshot(ctx, current)
+	})
 }
 
 // Called with mu held.

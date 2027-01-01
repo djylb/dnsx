@@ -115,7 +115,7 @@ func TestResolvedInstall(t *testing.T) {
 		if err != nil || f.creates != creates || f.repairs != repairs {
 			t.Fatalf("install %v %+v", err, f)
 		}
-		want := []Overlap{{otherZone, "peer", otherZone}, {"zone", "vpn", "zone"}}
+		want := []Overlap{{Suffix: otherZone, Other: "peer", Domain: otherZone}, {Suffix: "zone", Other: "vpn", Domain: "zone"}}
 		if !slices.Equal(report, want) {
 			t.Fatalf("report=%+v", report)
 		}

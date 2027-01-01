@@ -121,7 +121,8 @@ func rankServers(routes []dnsRoute, name string, listener netip.AddrPort) (map[i
 }
 
 // selectServers returns the servers of the best matching route. Names under a
-// suffix of their own stay with its servers. For the others, servers that
+// suffix of their own stay with its servers, even if all of them forward back
+// here: others must not learn the names of an internal domain. For the others, servers that
 // skip leaves out make room for those of lesser routes. The second result
 // reports that it left out any.
 func selectServers(routes []dnsRoute, name string, listener netip.AddrPort, skip func(upstream) bool) ([]upstream, bool) {

@@ -125,7 +125,7 @@ func TestResolvedRootStops(t *testing.T) {
 		}
 		return func() {
 				got := registerRoot(t, testSystem(d))
-				if !slices.Contains(got, Overlap{".", otherZone, "."}) || f.domains != "~. ~zone" {
+				if !slices.Contains(got, Overlap{Suffix: ".", Other: otherZone, Domain: "."}) || f.domains != "~. ~zone" {
 					t.Fatalf("domains %q report %v", f.domains, got)
 				}
 			}, func() {
