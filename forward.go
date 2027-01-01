@@ -21,9 +21,12 @@ import (
 
 const (
 	upstreamTimeout = 2 * time.Second
-	tlsPort         = 853
-	upstreamTCP     = "tcp"
-	upstreamUDP     = "udp"
+	// Leave as much time for plain DNS where nothing answers on the TLS port.
+	opportunisticTimeout = upstreamTimeout / 2
+
+	tlsPort     = 853
+	upstreamTCP = "tcp"
+	upstreamUDP = "udp"
 )
 
 var (
@@ -161,7 +164,7 @@ func (s *System) tryServers(ctx context.Context, f *routeCache, order *serverOrd
 		}
 		try, cancel := timeshim.WithTimeout(ctx, f.clock, upstreamTimeout)
 		var b []byte
-		b, err = server.exchange(try, s.dial, message)
+		b, err = server.exchange(try, f.clock, s.dial, message)
 		cancel()
 		if ctx.Err() != nil {
 			break
@@ -189,11 +192,16 @@ func declined(reply []byte) bool {
 	return code == RCodeServFail || code == RCodeRefused
 }
 
-func (s upstream) exchange(ctx context.Context, dial upstreamDial, q []byte) ([]byte, error) {
-	if s.encrypted {
-		b, err := s.query(ctx, dial, upstreamTCP, q)
-		if err == nil || !s.opportunistic {
-			return b, err
+func (s upstream) exchange(ctx context.Context, clock timeshim.Clock, dial upstreamDial, q []byte) ([]byte, error) {
+	switch {
+	case s.encrypted && !s.opportunistic:
+		return s.query(ctx, dial, upstreamTCP, q)
+	case s.encrypted:
+		try, cancel := timeshim.WithTimeout(ctx, clock, opportunisticTimeout)
+		b, err := s.query(try, dial, upstreamTCP, q)
+		cancel()
+		if err == nil {
+			return b, nil
 		}
 		s.encrypted = false
 	}

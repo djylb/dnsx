@@ -11,6 +11,10 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 func TestForwardTCPFallback(t *testing.T) {
@@ -82,10 +86,53 @@ func TestStrictTLS(t *testing.T) {
 		}()
 		return client, nil
 	}
-	if _, err := server.exchange(ctx, dial, nil); err == nil {
+	if _, err := server.exchange(ctx, timeshim.Real, dial, nil); err == nil {
 		t.Fatal("unverified TLS accepted")
 	}
 	if err := <-done; !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatal(err)
+	}
+}
+
+// Port 853 often goes unanswered where port 53 works. Only opportunistic
+// servers may then be asked without TLS, and still in time.
+func TestForwardSilentTLS(t *testing.T) {
+	t.Parallel()
+	for _, opportunistic := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			server := upstream{addr: netip.AddrPortFrom(dnsLinkAddress(2), 0), encrypted: true, opportunistic: opportunistic}
+			s, clock := forwardSystem(t, func(context.Context) ([]dnsRoute, error) { return defaultRoutes(server), nil })
+			q, answer := forwardMessages(t)
+			var networks []string
+			s.dial = func(ctx context.Context, network, _, _ string) (net.Conn, error) {
+				networks = append(networks, network)
+				if network == upstreamUDP {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					return responses(answer), nil
+				}
+				client, peer := net.Pipe()
+				go func() { _, _ = io.Copy(io.Discard, peer) }()
+				go func() {
+					defer func() { _ = peer.Close() }()
+					for range 4 {
+						synctest.Wait()
+						clock.Advance(upstreamTimeout / 4)
+					}
+				}()
+				return client, nil
+			}
+			start := clock.Now()
+			got, err := s.Forward(t.Context(), q)
+			if opportunistic {
+				if err != nil || !bytes.Equal(got, answer) || !slices.Equal(networks, []string{upstreamTCP, upstreamUDP}) {
+					t.Error(got, networks, err)
+				}
+			} else if err == nil || slices.Contains(networks, upstreamUDP) || clock.Now().Sub(start) < upstreamTimeout {
+				t.Error("strict TLS:", got, networks, err, clock.Now().Sub(start))
+			}
+			time.Sleep(time.Second) // for the clock to finish
+		})
 	}
 }
