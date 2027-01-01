@@ -27,6 +27,7 @@ type unavailableSystem struct {
 }
 
 func (*unavailableSystem) SupportsRoot() bool                              { return false }
+func (*unavailableSystem) SupportsPort() bool                              { return false }
 func (*unavailableSystem) Forward(context.Context, []byte) ([]byte, error) { return nil, nil }
 func (*unavailableSystem) Sweep(context.Context) error                     { return nil }
 func (*unavailableSystem) Open(context.Context, netip.Addr) (netip.Addr, error) {
@@ -188,6 +189,7 @@ type forwardingSystem struct {
 }
 
 func (*forwardingSystem) SupportsRoot() bool          { return true }
+func (*forwardingSystem) SupportsPort() bool          { return false }
 func (*forwardingSystem) Sweep(context.Context) error { return nil }
 
 func (s *forwardingSystem) Open(context.Context, netip.Addr) (netip.Addr, error) {
@@ -354,7 +356,7 @@ func TestStartOwnsSocketsOnValidationFailure(t *testing.T) {
 	}
 }
 
-func TestSystemDNSRequiresPort53(t *testing.T) {
+func TestSystemInstallValidation(t *testing.T) {
 	t.Parallel()
 	sys := dnsx.NewResolverFilesSystem(t.TempDir(), "")
 	opts := dnsx.InstallOptions{Port: 8053, Suffixes: []string{"ok.test", "bad..name"}}
@@ -370,34 +372,11 @@ func TestSystemDNSRequiresPort53(t *testing.T) {
 	}
 	var fields dnsx.Errors
 	_, err := sys.Install(t.Context(), opts)
-	if !errors.As(err, &fields) || len(fields) != 2 || fields[0].Field != "Port" {
+	if !errors.As(err, &fields) || len(fields) != 1 || fields[0].Field != "Suffixes[1]" {
 		t.Fatalf("install validation: %v", err)
 	}
-	checkListenPortValidation(t, sys, opts.Port)
 	if err := sys.Close(t.Context()); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func checkListenPortValidation(t *testing.T, sys *dnsx.System, port uint16) {
-	t.Helper()
-	scope := lifecycle.New(t.Context(), lifecycle.CancelOnError())
-	t.Cleanup(func() { scope.Close(nil); <-scope.Finished() })
-	lbs, err := dnsx.NewLoopbacks(dnsx.LoopbackConfig[netip.Addr]{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = dnsx.ListenLocal(dnsx.ListenConfig[netip.Addr]{
-		Scope: scope, Loopbacks: lbs, System: sys, Port: port,
-		OnQuery: new(dnsx.Resolver).Handle,
-		OnListen: func(context.Context, netip.AddrPort) (net.PacketConn, net.Listener, error) {
-			t.Fatal("attempt to bind unsupported system port")
-			return nil, nil, dnsx.ErrAddressInUse
-		},
-	})
-	var fields dnsx.Errors
-	if !errors.As(err, &fields) || len(fields) != 1 || fields[0].Field != "Port" {
-		t.Fatalf("listen validation: %v", err)
 	}
 }
 

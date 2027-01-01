@@ -95,7 +95,9 @@ func (d *networkManagerDNS) forwarding() forwarding {
 		if d.resolved == nil {
 			return forwarding{}
 		}
-		return d.resolved.forwarding()
+		f := d.resolved.forwarding()
+		f.setPort = nil // ipv4.dns holds addresses alone
+		return f
 	}
 	return forwarding{root: true, lookup: d.routes}
 }

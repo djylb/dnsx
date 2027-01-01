@@ -70,7 +70,7 @@ func TestWindowsNRPTLifetime(t *testing.T) {
 			t.Error(e)
 		}
 	}()
-	startNativeResolver(ctx, t, system, instance, suffix, rootName(suffix), addr)
+	startNativeResolver(ctx, t, system, instance, suffix, rootName(suffix), netip.AddrPortFrom(addr, 53))
 	if _, err = system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix, "."}}); err != nil {
 		t.Fatal(err)
 	}

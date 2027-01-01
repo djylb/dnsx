@@ -57,11 +57,15 @@ type SystemDNS interface {
 	SystemForwarder
 	// SupportsRoot reports the capability of the backend selected by Open.
 	SupportsRoot() bool
+	// SupportsPort reports whether the rules of the backend selected by Open
+	// can name a port other than 53.
+	SupportsPort() bool
 	// Sweep removes stale registrations, including those of other dead
 	// instances. Call it before Open.
 	Sweep(ctx context.Context) error
-	// Open claims the instance until Close and returns the address to bind on
-	// port 53. The returned address may differ from the supplied loopback.
+	// Open claims the instance until Close and returns the address to bind.
+	// The returned address may differ from the supplied loopback. The port is
+	// 53, or any other where SupportsPort then says yes.
 	Open(ctx context.Context, addr netip.Addr) (netip.Addr, error)
 	// Install replaces the entire suffix list after the listener is serving.
 	// An empty list withdraws the registration. On failure an adapter should
@@ -93,7 +97,8 @@ type InstallOptions struct {
 	// too. On Windows, more specific rules win and group policy can disable
 	// local rules. resolvconf supports "." only with exclusive interfaces.
 	Suffixes []string
-	// Port is the bound DNS port. Zero means 53. System adapters require 53.
+	// Port is the bound DNS port. Zero means 53. Another one requires
+	// SupportsPort.
 	Port uint16
 }
 
@@ -137,10 +142,11 @@ type System struct {
 	release func()
 	addr    netip.Addr
 	current []string
+	port    uint16 // of current
 	mu      sync.Mutex
 }
 
-// systemDriver takes validated, normalized registrations on port 53.
+// systemDriver takes validated, normalized registrations.
 type systemDriver interface {
 	forwarding() forwarding
 	sweep(ctx context.Context, reap reapFunc) error
@@ -268,6 +274,16 @@ func (s *System) SupportsRoot() bool {
 	return s.addr.IsValid() && s.driver.forwarding().root
 }
 
+// SupportsPort reports whether the rules of the opened backend can name a port
+// other than 53: resolver files and the dynamic store on macOS, and
+// systemd-resolved since version 246. Other Linux backends and Windows name an
+// address alone.
+func (s *System) SupportsPort() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addr.IsValid() && s.driver.forwarding().setPort != nil
+}
+
 func systemDomain(name string) string {
 	if name == "." {
 		return name
@@ -284,8 +300,9 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) ([]Overlap, e
 		return nil, ErrClosed
 	}
 	var invalid Errors
-	if e := systemPortError(opts.Port); e != nil {
-		invalid = append(invalid, e)
+	port := cmp.Or(opts.Port, dnsPort)
+	if port != dnsPort && s.driver.forwarding().setPort == nil {
+		invalid = append(invalid, &FieldError{Field: "Port", Err: errSystemPort})
 	}
 	want := make([]string, 0, len(opts.Suffixes))
 	for i, suffix := range opts.Suffixes {
@@ -305,20 +322,27 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) ([]Overlap, e
 	}
 	slices.Sort(want)
 	want = slices.Compact(want)
-	return s.install(ctx, want)
+	return s.install(ctx, want, port)
 }
 
-func (s *System) install(ctx context.Context, want []string) ([]Overlap, error) {
+func (s *System) usePort(port uint16) {
+	if f := s.driver.forwarding(); f.setPort != nil {
+		f.setPort(port)
+	}
+}
+
+func (s *System) install(ctx context.Context, want []string, port uint16) ([]Overlap, error) {
+	s.usePort(port)
 	f := s.driver.forwarding()
 	root := slices.Contains(want, ".")
 	if root && !f.root {
+		s.usePort(cmp.Or(s.port, dnsPort))
 		return nil, ErrRootUnsupported
 	}
-	// A query can arrive as soon as the first rule is published.
 	enable := f.enabled(root, want)
 	wasActive := s.active.Load().live()
-	if enable && !wasActive {
-		s.active.Store(s.prepareRoutes(ctx, f))
+	if enable {
+		s.startForwarding(ctx, f, port)
 	}
 	report, err := s.driver.Install(ctx, want)
 	if err != nil {
@@ -331,7 +355,7 @@ func (s *System) install(ctx context.Context, want []string) ([]Overlap, error) 
 	if !enable {
 		s.stopForwarding()
 	}
-	s.current = want
+	s.current, s.port = want, port
 	return sortedOverlaps(report), nil
 }
 
@@ -343,6 +367,7 @@ func sortedOverlaps(report []Overlap) []Overlap {
 }
 
 func (s *System) rollback(ctx context.Context, err error) error {
+	s.usePort(cmp.Or(s.port, dnsPort))
 	if _, unchanged := errors.AsType[*systemInstallUnchangedError](err); unchanged {
 		return nil
 	}
@@ -353,6 +378,18 @@ func (s *System) rollback(ctx context.Context, err error) error {
 		return fmt.Errorf("restore registration: %w", restoreErr)
 	}
 	return nil
+}
+
+// A query can arrive as soon as the first rule is published.
+func (s *System) startForwarding(ctx context.Context, f forwarding, port uint16) {
+	old := s.active.Load()
+	if old.live() && s.port == port {
+		return
+	}
+	s.active.Store(s.prepareRoutes(ctx, f, port))
+	if old.live() {
+		old.close()
+	}
 }
 
 func (s *System) stopForwarding() {
@@ -376,7 +413,7 @@ func (s *System) Close(ctx context.Context) error {
 	s.stopForwarding()
 	s.release()
 	s.release = nil
-	s.current = nil
+	s.current, s.port = nil, 0
 	s.addr = netip.Addr{}
 	return nil
 }
@@ -386,11 +423,4 @@ func wrapSystemError(err error) error {
 		return nil
 	}
 	return fmt.Errorf("dnsx: system DNS: %w", err)
-}
-
-func systemPortError(port uint16) *FieldError {
-	if port != 0 && port != dnsPort {
-		return &FieldError{Field: "Port", Err: errSystemPort}
-	}
-	return nil
 }

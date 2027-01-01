@@ -75,7 +75,7 @@ func register(ctx context.Context, listener dnsx.Listener, suffixes []string) er
 	if listener.System == nil { // it serves, but the system does not ask it
 		return fmt.Errorf("open system DNS: %w", listener.SystemError)
 	}
-	if _, err := listener.System.Install(ctx, dnsx.InstallOptions{Suffixes: suffixes}); err != nil {
+	if _, err := listener.System.Install(ctx, dnsx.InstallOptions{Suffixes: suffixes, Port: listener.Addr.Port()}); err != nil {
 		return fmt.Errorf("register names: %w", err)
 	}
 	return nil

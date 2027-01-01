@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/djylb/lifecycle"
@@ -29,12 +30,17 @@ type ListenConfig[K loopbackKey] struct {
 	Loopbacks  *Loopbacks[K]
 	System     SystemDNS
 	Fallback   netip.Addr
-	Idle       time.Duration
+	// SystemPorts replaces Port while a System that can name a port is open.
+	// They are tried in order until one is free. Use it to leave port 53 of
+	// the adapter's address to other programs.
+	SystemPorts []uint16
+	Idle        time.Duration
 	// MaxInflight bounds concurrent UDP queries. Zero uses 64.
 	MaxInflight int
 	// Attempts bounds retries for busy loopbacks. Zero uses eight.
 	Attempts int
-	// Port is the local listener port. Zero uses 53. System DNS requires 53.
+	// Port is the local listener port. Zero uses 53. With a System that cannot
+	// name another port, ListenLocal reports a FieldError.
 	Port uint16
 	// FallbackOnBindError enables a local-only retry when the system
 	// adapter's address differs from the candidate and could not be bound.
@@ -123,10 +129,8 @@ func validateListen[K loopbackKey](c ListenConfig[K]) Errors {
 		invalid = append(invalid, &FieldError{Field: "Fallback", Err: errLoopback})
 	}
 	invalid = append(invalid, serverLimits(c.Idle, c.MaxInflight)...)
-	if c.System != nil {
-		if e := systemPortError(c.Port); e != nil {
-			invalid = append(invalid, e)
-		}
+	if slices.Contains(c.SystemPorts, 0) {
+		invalid = append(invalid, &FieldError{Field: "SystemPorts", Err: errEmpty})
 	}
 	return invalid
 }
@@ -148,10 +152,11 @@ func bindLocal[K loopbackKey](ctx context.Context, c *ListenConfig[K], lo netip.
 			addr = a
 		}
 	}
-	ap := netip.AddrPortFrom(addr, c.Port)
-	server, err := startLocal(ctx, *c, ap)
-	if err == nil {
-		out.Server, out.System, out.Addr = server, c.System, ap
+	ports, err := systemPorts(c)
+	if err != nil {
+		return true, errors.Join(err, closeSystem(ctx, c.System))
+	}
+	if err = startFirst(ctx, c, addr, ports, out); err == nil {
 		return true, nil
 	}
 	cleanupErr := closeSystem(ctx, c.System)
@@ -165,15 +170,42 @@ func bindLocal[K loopbackKey](ctx context.Context, c *ListenConfig[K], lo netip.
 		}
 		out.SystemError = failure
 		c.System = nil
-		ap = netip.AddrPortFrom(lo, c.Port)
-		server, err = startLocal(ctx, *c, ap)
-		if err == nil {
-			out.Server, out.Addr = server, ap
+		if err = startFirst(ctx, c, lo, []uint16{c.Port}, out); err == nil {
 			return true, nil
 		}
 		failure = err
 	}
 	return errors.Is(failure, ErrFixedLoopbackInUse), failure
+}
+
+// startFirst serves on the first port that is free.
+func startFirst[K loopbackKey](ctx context.Context, c *ListenConfig[K], addr netip.Addr, ports []uint16, out *Listener) error {
+	var err error
+	for _, port := range ports {
+		ap := netip.AddrPortFrom(addr, port)
+		var server *Server
+		if server, err = startLocal(ctx, *c, ap); err == nil {
+			out.Server, out.System, out.Addr = server, c.System, ap
+			return nil
+		}
+		if !busyAddress(err) {
+			break
+		}
+	}
+	return err
+}
+
+func systemPorts[K loopbackKey](c *ListenConfig[K]) ([]uint16, error) {
+	switch {
+	case c.System == nil || c.Port == dnsPort && len(c.SystemPorts) == 0:
+	case c.System.SupportsPort():
+		if len(c.SystemPorts) > 0 {
+			return c.SystemPorts, nil
+		}
+	case c.Port != dnsPort:
+		return nil, Errors{&FieldError{Field: "Port", Err: errSystemPort}}
+	}
+	return []uint16{c.Port}, nil
 }
 
 func listenError(adapter SystemDNS, err error) error {

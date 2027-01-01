@@ -27,6 +27,8 @@ type linuxDNS struct {
 	addr       netip.Addr
 	name       string
 	index      int32
+	port       uint16
+	namesPort  bool
 }
 
 const dummyKind = "dummy"
@@ -111,10 +113,37 @@ func (l *linuxDNS) Open(ctx context.Context, _ netip.Addr) (netip.Addr, error) {
 		}
 		return netip.Addr{}, fmt.Errorf("%w: query resolved: %w", ErrNotReady, err)
 	}
+	version, err := l.run(ctx, "--version")
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("read resolved version: %w", err)
+	}
+	l.namesPort = resolvedVersion(string(version)) >= resolvedPortVersion
 	if err := l.createLink(ctx); err != nil {
 		return netip.Addr{}, err
 	}
 	return l.addr, nil
+}
+
+// resolvedPortVersion is the first systemd-resolved that accepts a port with
+// the DNS server of a link.
+const resolvedPortVersion = 246
+
+// resolvedVersion reads the first line of "resolvectl --version", such as
+// "systemd 245 (245.4-4ubuntu3)". Zero means unknown.
+func resolvedVersion(out string) int {
+	rest, ok := strings.CutPrefix(out, "systemd ")
+	if !ok {
+		return 0
+	}
+	end := strings.IndexFunc(rest, func(r rune) bool { return r < '0' || r > '9' })
+	if end < 0 {
+		end = len(rest)
+	}
+	version, err := strconv.Atoi(rest[:end])
+	if err != nil {
+		return 0
+	}
+	return version
 }
 
 func (l *linuxDNS) createLink(ctx context.Context) error {
@@ -210,7 +239,7 @@ func (l *linuxDNS) Install(ctx context.Context, suffixes []string) ([]Overlap, e
 	if err := l.set(ctx, "dnsovertls", id, "no"); err != nil {
 		return nil, err
 	}
-	if err := l.set(ctx, "dns", id, l.addr.String()); err != nil {
+	if err := l.set(ctx, "dns", id, l.server()); err != nil {
 		return nil, err
 	}
 	if err := l.set(ctx, append([]string{"domain", id}, routingDomains(suffixes)...)...); err != nil {
@@ -291,7 +320,18 @@ func routingDomains(suffixes []string) []string {
 }
 
 func (l *linuxDNS) forwarding() forwarding {
-	return forwarding{root: true, lookup: l.routes}
+	f := forwarding{root: true, lookup: l.routes}
+	if l.namesPort {
+		f.setPort = func(port uint16) { l.port = port }
+	}
+	return f
+}
+
+func (l *linuxDNS) server() string {
+	if l.port == 0 || l.port == dnsPort {
+		return l.addr.String()
+	}
+	return netip.AddrPortFrom(l.addr, l.port).String()
 }
 
 func (l *linuxDNS) routes(ctx context.Context) ([]dnsRoute, error) {
@@ -321,7 +361,7 @@ func resolvedRoutes(status, own string) []dnsRoute {
 		}
 		route := resolvedRoute(fields, link)
 		if link == "" {
-			fallback = dnsRoute{defaultRoute: true, servers: resolvedServers(fields["Fallback DNS Servers"], link, fields["Protocols"])}
+			fallback = dnsRoute{defaultRoute: true, servers: resolvedServers(fields["Fallback DNS Servers"], link, statusProtocols(fields))}
 		}
 		if len(route.servers) > 0 {
 			routes = append(routes, route)
@@ -347,6 +387,22 @@ func statusFields(body string) map[string][]string {
 	return fields
 }
 
+// statusProtocols lists the settings in the form of current versions. Older
+// ones, such as 245, write a row per setting.
+func statusProtocols(fields map[string][]string) []string {
+	protocols := slices.Clone(fields["Protocols"])
+	if slices.Contains(fields["DefaultRoute setting"], "yes") {
+		protocols = append(protocols, "+DefaultRoute")
+	}
+	switch tls := fields["DNSOverTLS setting"]; {
+	case slices.Contains(tls, "yes"):
+		protocols = append(protocols, "+DNSOverTLS")
+	case slices.Contains(tls, "opportunistic"):
+		protocols = append(protocols, "DNSOverTLS=opportunistic")
+	}
+	return protocols
+}
+
 func resolvedServers(values []string, link string, protocols []string) []upstream {
 	opportunistic := slices.Contains(protocols, "DNSOverTLS=opportunistic")
 	encrypted := opportunistic || slices.Contains(protocols, "+DNSOverTLS")
@@ -367,7 +423,7 @@ func resolvedServers(values []string, link string, protocols []string) []upstrea
 }
 
 func resolvedRoute(fields map[string][]string, link string) dnsRoute {
-	protocols := fields["Protocols"]
+	protocols := statusProtocols(fields)
 	route := dnsRoute{defaultRoute: link == "" || slices.Contains(protocols, "+DefaultRoute") || slices.Contains(fields["Default Route"], "yes")}
 	for _, domain := range fields["DNS Domain"] {
 		route.domains = append(route.domains, systemDomain(strings.TrimPrefix(domain, "~")))

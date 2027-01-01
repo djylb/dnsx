@@ -38,9 +38,11 @@ type upstreamDial func(context.Context, string, string, string) (net.Conn, error
 
 type forwarding struct {
 	// A watched source pushes snapshots instead of probing on queries.
-	watch        func(*routeCache)
-	changes      <-chan struct{}
-	lookup       func(context.Context) ([]dnsRoute, error)
+	watch   func(*routeCache)
+	changes <-chan struct{}
+	lookup  func(context.Context) ([]dnsRoute, error)
+	// setPort chooses the port that later rules name. Nil means always 53.
+	setPort      func(uint16)
 	root, global bool
 }
 
@@ -75,7 +77,13 @@ func (r dnsRoute) match(name string) int {
 	return best
 }
 
-func selectServers(routes []dnsRoute, name string, listener netip.Addr) []upstream {
+// listensAt compares the address and, where the system gives one, the port.
+func (s upstream) listensAt(listener netip.AddrPort) bool {
+	return s.addr.Addr().Unmap().WithZone("") == listener.Addr().Unmap().WithZone("") &&
+		(s.addr.Port() == listener.Port() || s.addr.Port() == 0 && listener.Port() == dnsPort)
+}
+
+func selectServers(routes []dnsRoute, name string, listener netip.AddrPort) []upstream {
 	var result []upstream
 	best := 0
 	for _, r := range routes {
@@ -85,7 +93,7 @@ func selectServers(routes []dnsRoute, name string, listener netip.Addr) []upstre
 		}
 		for _, s := range r.servers {
 			a := s.addr.Addr().Unmap().WithZone("")
-			if !a.IsValid() || a.IsUnspecified() || a == listener.Unmap().WithZone("") {
+			if !a.IsValid() || a.IsUnspecified() || s.listensAt(listener) {
 				continue
 			}
 			if score > best {

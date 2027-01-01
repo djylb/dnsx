@@ -129,6 +129,11 @@ leaves the file alone for a while, then tries again and signals the result.
 
 - Changing system DNS usually requires administrator rights. Depending on the
   system, binding port 53 may also require privileges.
+- The adapter binds port 53 by default. Where the rules can name a port (macOS
+  and systemd-resolved 246 or later), `ListenConfig.SystemPorts` lets it use
+  another one, so that port 53 stays free for other programs. Pass the port of
+  `Listener.Addr` to `Install`. Programs that ask `127.0.0.1:53` themselves,
+  without the system resolver, then get no answer from this listener.
 - Close the system adapter before the listener. If `Close` fails, keep the
   listener running and retry while registrations may still be active.
 - To receive every query, install the suffix `.` where `SupportsRoot` says yes.

@@ -263,11 +263,11 @@ func fakeStore(t *testing.T, step func(), owner *string) dynamicStore {
 
 func TestStoreUpstreams(t *testing.T) {
 	t.Parallel()
-	s := dynamicStore{dns: func(context.Context) (string, error) {
+	s := dynamicStore{run: func(context.Context, string) (string, error) { return "", nil }, dns: func(context.Context) (string, error) {
 		return fmt.Sprintf("resolver #1\n nameserver[0] : %s\nDNS configuration (for scoped queries)\nresolver #2\n nameserver[0] : %s\n if_index : 4 (b)\n port : 54\n", resolverLoopback(), dnsLinkAddress(2)), nil
 	}}
-	routes, err := s.routes(t.Context())
-	servers := selectServers(routes, otherZone, resolverLoopback())
+	routes, err := s.routes(t.Context(), netip.AddrPortFrom(resolverLoopback(), dnsPort))
+	servers := selectServers(routes, otherZone, netip.AddrPortFrom(resolverLoopback(), dnsPort))
 	if err != nil || len(servers) != 1 || servers[0].link != "b" || servers[0].addr.Port() != 54 {
 		t.Fatal(servers, err)
 	}

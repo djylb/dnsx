@@ -23,7 +23,7 @@ var (
 	errDuplicateKey      = errors.New("duplicate key")
 	errInvalidKey        = errors.New("must be comparable and equal to itself")
 	errSocketRequired    = errors.New("at least one UDP or TCP socket is required")
-	errSystemPort        = errors.New("system DNS requires port 53")
+	errSystemPort        = errors.New("the system DNS rules cannot name a port other than 53")
 	errResolverFileOwned = errors.New("is owned by another process")
 )
 

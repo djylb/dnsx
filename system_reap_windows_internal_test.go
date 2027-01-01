@@ -91,7 +91,7 @@ func TestAdapterRoutes(t *testing.T) {
 		routes[1].servers[0].addr.Addr() != fast || routes[2].servers[0].addr.Addr() != slow {
 		t.Fatal(routes)
 	}
-	got := selectServers(routes, otherZone, netip.IPv6Loopback())
+	got := selectServers(routes, otherZone, netip.AddrPortFrom(netip.IPv6Loopback(), dnsPort))
 	if len(got) != 1 || got[0].link != "b" || got[0].addr.Addr() != fast {
 		t.Fatal(got)
 	}

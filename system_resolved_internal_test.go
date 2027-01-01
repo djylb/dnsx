@@ -15,6 +15,7 @@ import (
 type fakeResolved struct {
 	busErr, listErr error
 	domains         string
+	version         string
 	links           []dnsLink
 	creates         int32
 	writes, repairs int
@@ -54,6 +55,9 @@ func (f *fakeResolved) run(_ context.Context, args ...string) ([]byte, error) {
 	if slices.Equal(args, []string{"status"}) {
 		return nil, nil
 	}
+	if slices.Equal(args, []string{"--version"}) {
+		return []byte(f.version), nil
+	}
 	if slices.Equal(args, []string{"domain"}) {
 		if f.busErr != nil {
 			return nil, f.busErr
@@ -83,8 +87,13 @@ const otherZone = "other"
 
 func openResolved(t *testing.T) (*fakeResolved, *System) {
 	t.Helper()
+	return openResolvedVersion(t, "systemd 249 (249.11)\n+PAM +AUDIT\n")
+}
+
+func openResolvedVersion(t *testing.T, version string) (*fakeResolved, *System) {
+	t.Helper()
 	ctx := t.Context()
-	f := new(fakeResolved)
+	f := &fakeResolved{version: version}
 	s := &System{driver: f.driver(t), tag: ownTag, claim: fakeClaims{}.claim}
 	if _, err := s.Open(ctx, netip.IPv6Loopback()); err != nil {
 		t.Fatal(err)
@@ -146,5 +155,98 @@ func TestResolvedReadFailure(t *testing.T) {
 	_, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}})
 	if !errors.Is(err, io.ErrClosedPipe) || f.writes != 5 {
 		t.Fatalf("read and rollback %v %+v", err, f)
+	}
+}
+
+func TestResolvedPortVersion(t *testing.T) {
+	t.Parallel()
+	for version, want := range map[string]bool{
+		"systemd 245 (245.4-4ubuntu3.24)\n+PAM +AUDIT\n": false,
+		"systemd 246 (v246.15-1.fc33)\n+PAM +AUDIT\n":    true,
+		"systemd 256~rc3\n":                              true,
+		"resolvectl\n":                                   false,
+		"":                                               false,
+	} {
+		_, s := openResolvedVersion(t, version)
+		if got := s.SupportsPort(); got != want {
+			t.Errorf("%q: port supported %v", version, got)
+		}
+		_, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}, Port: otherPort})
+		if (err == nil) != want || !want && !errors.Is(err, errSystemPort) {
+			t.Errorf("%q: %v", version, err)
+		}
+	}
+}
+
+// The rules of NetworkManager name an address alone, also where it hands them
+// to systemd-resolved.
+func TestNetworkManagerPort(t *testing.T) {
+	t.Parallel()
+	f := &fakeResolved{version: "systemd 249\n"}
+	resolved := f.driver(t)
+	if _, err := resolved.Open(t.Context(), netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	if f := (&networkManagerDNS{useResolved: true, resolved: resolved}).forwarding(); f.setPort != nil || f.lookup == nil {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestResolvedPort(t *testing.T) {
+	t.Parallel()
+	f, s := openResolved(t)
+	d, ok := s.driver.(*linuxDNS)
+	if !ok {
+		t.Fatalf("driver %T", s.driver)
+	}
+	var servers []string
+	d.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "dns" {
+			servers = append(servers, args[2])
+		}
+		return f.run(ctx, args...)
+	}
+	for _, port := range []uint16{0, otherPort} {
+		if _, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}, Port: port}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(servers, []string{"169.254.53.1", "169.254.53.1:5300"}) {
+		t.Fatal(servers)
+	}
+}
+
+func TestResolvedStatusSettings(t *testing.T) {
+	t.Parallel()
+	// Version 245 writes a row per setting.
+	const status = `Global
+       LLMNR setting: no
+  DNSOverTLS setting: no
+
+Link 3 (eth0)
+      Current Scopes: DNS
+DefaultRoute setting: yes
+       LLMNR setting: yes
+  DNSOverTLS setting: opportunistic
+         DNS Servers: 192.0.2.1
+                      192.0.2.2
+
+Link 4 (vpn)
+      Current Scopes: DNS
+DefaultRoute setting: no
+  DNSOverTLS setting: yes
+         DNS Servers: 192.0.2.3
+          DNS Domain: ~other
+`
+	routes := resolvedRoutes(status, "own")
+	if len(routes) != 2 {
+		t.Fatalf("%+v", routes)
+	}
+	plain, vpn := routes[0], routes[1]
+	if !plain.defaultRoute || len(plain.servers) != 2 || !plain.servers[0].encrypted || !plain.servers[0].opportunistic {
+		t.Errorf("default link %+v", plain)
+	}
+	if vpn.defaultRoute || !slices.Equal(vpn.domains, []string{otherZone}) || !vpn.servers[0].encrypted || vpn.servers[0].opportunistic {
+		t.Errorf("link of a zone %+v", vpn)
 	}
 }

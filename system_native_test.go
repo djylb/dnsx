@@ -1,5 +1,3 @@
-//go:build darwin || windows
-
 package dnsx_test
 
 import (
@@ -51,15 +49,20 @@ func TestNativeSystemDNS(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	startNativeResolver(ctx, t, system, tag, suffix, name, addr)
-	checkNativeSystemRegistration(ctx, t, system, tag, suffix, addr)
+	// Rules that can name a port leave 53 to the other programs of the host.
+	ap := netip.AddrPortFrom(addr, 53)
+	if system.SupportsPort() {
+		ap = netip.AddrPortFrom(addr, 53053)
+	}
+	startNativeResolver(ctx, t, system, tag, suffix, name, ap)
+	checkNativeSystemRegistration(ctx, t, system, tag, suffix, ap)
 }
 
 func rootName(suffix string) string {
 	return "answer.root-" + suffix
 }
 
-func checkNativeSystemRegistration(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix string, addr netip.Addr) {
+func checkNativeSystemRegistration(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix string, ap netip.AddrPort) {
 	t.Helper()
 	server, err := url.Parse(os.Getenv("DNSX_TEST_URL"))
 	if err != nil || server.Hostname() == "" {
@@ -70,10 +73,10 @@ func checkNativeSystemRegistration(ctx context.Context, t *testing.T, system *dn
 	if !system.SupportsRoot() {
 		t.Fatal("root unsupported")
 	}
-	if _, err = system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix, "."}}); err != nil {
+	if _, err = system.Install(ctx, dnsx.InstallOptions{Suffixes: []string{suffix, "."}, Port: ap.Port()}); err != nil {
 		t.Fatal(err)
 	}
-	nativeDNSReadback(ctx, t, tag, suffix, addr)
+	nativeDNSReadback(ctx, t, tag, suffix, ap.Addr())
 	nativeLookup(ctx, t, rootName(suffix))
 	verifyNativeUpstream(ctx, t, host)
 	question := dnsx.Question{Name: host, Type: dnsx.TypeA}
@@ -103,16 +106,15 @@ func verifyNativeUpstream(ctx context.Context, t *testing.T, host string) {
 	}
 }
 
-func startNativeResolver(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix, name string, addr netip.Addr) {
+func startNativeResolver(ctx context.Context, t *testing.T, system *dnsx.System, tag, suffix, name string, ap netip.AddrPort) {
 	t.Helper()
-	ap := netip.AddrPortFrom(addr, 53).String()
 	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(ctx, "udp", ap)
+	pc, err := lc.ListenPacket(ctx, "udp", ap.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
-	ln, err := lc.Listen(ctx, "tcp", ap)
+	ln, err := lc.Listen(ctx, "tcp", ap.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +136,7 @@ func startNativeResolver(ctx context.Context, t *testing.T, system *dnsx.System,
 			t.Fatal(updateErr)
 		}
 	}
-	if _, err := dnsx.Start(dnsx.ServerConfig{Scope: owner, Addr: addr, UDP: pc, TCP: ln, OnQuery: func(q []byte) ([]byte, bool) {
+	if _, err := dnsx.Start(dnsx.ServerConfig{Scope: owner, Addr: ap.Addr(), UDP: pc, TCP: ln, OnQuery: func(q []byte) ([]byte, bool) {
 		if r, ok := resolver.Handle(q); ok {
 			return r, true
 		}

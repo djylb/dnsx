@@ -20,14 +20,15 @@ const routeLifetime = upstreamTimeout
 const failureMemory = 30 * time.Second
 
 type routeCache struct {
-	clock    timeshim.Clock
-	lookup   func(context.Context) ([]dnsRoute, error)
-	listener netip.Addr
-
+	clock   timeshim.Clock
+	lookup  func(context.Context) ([]dnsRoute, error)
 	latest  *routeSnapshot
 	pending *routeRefresh
-	mu      sync.Mutex
-	closed  bool
+
+	listener netip.AddrPort
+
+	mu     sync.Mutex
+	closed bool
 }
 
 type routeSnapshot struct {
@@ -45,8 +46,8 @@ type routeRefresh struct {
 
 // The cache isn't visible until Install publishes it. A failed probe leaves
 // no snapshot, so the first queries share a fresh attempt.
-func (s *System) prepareRoutes(ctx context.Context, f forwarding) *routeCache {
-	c := &routeCache{clock: timeshim.Or(s.clock), lookup: f.lookup, listener: s.addr}
+func (s *System) prepareRoutes(ctx context.Context, f forwarding, port uint16) *routeCache {
+	c := &routeCache{clock: timeshim.Or(s.clock), lookup: f.lookup, listener: netip.AddrPortFrom(s.addr, port)}
 	if f.watch != nil {
 		c.publish(nil)
 		f.watch(c)

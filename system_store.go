@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -17,10 +18,13 @@ type dynamicStore struct {
 }
 
 func (d *resolverFiles) forwarding() forwarding {
-	if d.store == nil {
-		return forwarding{}
+	f := forwarding{setPort: func(port uint16) { d.port = port }}
+	if d.store != nil {
+		own := netip.AddrPortFrom(d.addr, d.port)
+		f.root = true
+		f.lookup = func(ctx context.Context) ([]dnsRoute, error) { return d.store.routes(ctx, own) }
 	}
-	return forwarding{root: true, lookup: d.store.routes}
+	return f
 }
 
 func (s *dynamicStore) tags(ctx context.Context) ([]string, error) {
@@ -46,36 +50,21 @@ func (s *dynamicStore) sweep(ctx context.Context, reap reapFunc) error {
 	}
 	var failures []error
 	for _, tag := range tags {
-		if err := reap(tag, func() error { return s.update(ctx, tag, netip.Addr{}) }); err != nil {
+		if err := reap(tag, func() error { return s.update(ctx, tag, netip.AddrPort{}) }); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
 }
 
-// Publish the complete dictionary, including its ownership marker, at once.
-// "add" cannot overwrite another service even if it appears after the read.
-func (s *dynamicStore) update(ctx context.Context, tag string, addr netip.Addr) error {
+func (s *dynamicStore) update(ctx context.Context, tag string, addr netip.AddrPort) error {
 	key := servicePrefix + tag + "/DNS"
 	data, err := s.run(ctx, "show "+key+"\n")
 	if err != nil {
 		return err
 	}
-	owned := strings.Contains(data, "DNSXOwner : "+tag+"\n")
-	var script string
-	switch {
-	case addr.IsValid() && !owned:
-		script = fmt.Sprintf(`d.init
-d.add DNSXOwner %s
-d.add ServerAddresses * %s
-d.add SupplementalMatchDomains * ""
-d.add SupplementalMatchOrders * # 1
-d.add SearchOrder # 1
-add %s
-`, tag, addr, key)
-	case !addr.IsValid() && owned:
-		script = "remove " + key + "\n"
-	default:
+	script := storeChange(data, key, tag, addr)
+	if script == "" {
 		return nil
 	}
 	output, err := s.run(ctx, script)
@@ -88,7 +77,66 @@ add %s
 	return nil
 }
 
-func (s *dynamicStore) routes(ctx context.Context) ([]dnsRoute, error) {
+// Publish the complete dictionary, including its ownership marker, at once.
+// "add" cannot overwrite another service even if it appears after the read.
+// "set" replaces an entry of this instance that names another port.
+func storeChange(data, key, tag string, addr netip.AddrPort) string {
+	owned := strings.Contains(data, "DNSXOwner : "+tag+"\n")
+	switch {
+	case !addr.IsValid() && owned:
+		return "remove " + key + "\n"
+	case !addr.IsValid() || owned && storePort(data) == addr.Port():
+		return ""
+	case owned:
+		return storeEntry(tag, addr) + "set " + key + "\n"
+	}
+	return storeEntry(tag, addr) + "add " + key + "\n"
+}
+
+func storeEntry(tag string, addr netip.AddrPort) string {
+	entry := fmt.Sprintf(`d.init
+d.add DNSXOwner %s
+d.add ServerAddresses * %s
+d.add SupplementalMatchDomains * ""
+d.add SupplementalMatchOrders * # 1
+d.add SearchOrder # 1
+`, tag, addr.Addr())
+	if addr.Port() != dnsPort {
+		entry += fmt.Sprintf("d.add ServerPort # %d\n", addr.Port())
+	}
+	return entry
+}
+
+func storePort(entry string) uint16 {
+	for line := range strings.Lines(entry) {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "ServerPort : "); ok {
+			port, _ := strconv.ParseUint(value, 10, 16)
+			return uint16(port)
+		}
+	}
+	return dnsPort
+}
+
+// peers returns the listeners of all instances that take every query. Two of
+// them that forward to each other would never answer.
+func (s *dynamicStore) peers(ctx context.Context, own netip.AddrPort) ([]netip.AddrPort, error) {
+	listeners := []netip.AddrPort{own}
+	tags, err := s.tags(ctx)
+	for _, tag := range tags {
+		var entry string
+		if entry, err = s.run(ctx, "show "+servicePrefix+tag+"/DNS\n"); err != nil {
+			break
+		}
+		listeners = append(listeners, netip.AddrPortFrom(resolverLoopback(), storePort(entry)))
+	}
+	return listeners, err
+}
+
+func (s *dynamicStore) routes(ctx context.Context, own netip.AddrPort) ([]dnsRoute, error) {
+	listeners, err := s.peers(ctx, own)
+	if err != nil {
+		return nil, err
+	}
 	data, err := s.dns(ctx)
 	if err != nil {
 		return nil, err
@@ -96,17 +144,20 @@ func (s *dynamicStore) routes(ctx context.Context) ([]dnsRoute, error) {
 	// Some services appear only in the scoped view after adding the
 	// supplemental default. Use those when the first view has no upstream.
 	general, scoped, _ := strings.Cut(data, "DNS configuration (for scoped queries)")
-	routes := serviceRoutes(general)
-	if len(selectServers(routes, "", resolverLoopback())) == 0 {
-		return append(routes, serviceRoutes(scoped)...), nil
+	routes := serviceRoutes(general, listeners)
+	if len(selectServers(routes, "", own)) == 0 {
+		return append(routes, serviceRoutes(scoped, listeners)...), nil
 	}
 	return routes, nil
 }
 
-func serviceRoutes(data string) []dnsRoute {
+func serviceRoutes(data string, listeners []netip.AddrPort) []dnsRoute {
 	var routes []dnsRoute
 	for section := range strings.SplitSeq(data, "resolver #") {
 		route := serviceRoute(section)
+		route.servers = slices.DeleteFunc(route.servers, func(s upstream) bool {
+			return slices.ContainsFunc(listeners, s.listensAt)
+		})
 		if len(route.servers) > 0 {
 			routes = append(routes, route)
 		}
