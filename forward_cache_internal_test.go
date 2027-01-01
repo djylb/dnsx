@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/djylb/timeshim"
 )
@@ -347,6 +348,126 @@ func TestForwardPreference(t *testing.T) {
 			t.Fatal(dials)
 		}
 	})
+}
+
+// silentConn swallows a query, lets the server timeout pass and never answers.
+func silentConn(t *testing.T, q []byte, clock *timeshim.Fake) net.Conn {
+	t.Helper()
+	client, peer := net.Pipe()
+	go func() {
+		defer func() { _ = peer.Close() }()
+		if _, err := io.ReadFull(peer, make([]byte, len(q))); err != nil {
+			t.Error(err)
+		}
+		clock.Advance(upstreamTimeout)
+		_, _ = peer.Read(make([]byte, 1))
+	}()
+	return client
+}
+
+func TestForwardPreferenceExpires(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		first, second := forwardServer(2), forwardServer(3)
+		s, clock := forwardSystem(t, func(context.Context) ([]dnsRoute, error) { return defaultRoutes(first, second), nil })
+		q, answer := forwardMessages(t)
+		down := true
+		var dials []string
+		s.dial = func(_ context.Context, _, addr, _ string) (net.Conn, error) {
+			dials = append(dials, addr)
+			if down && addr == first.addr.String() {
+				return silentConn(t, q, clock), nil
+			}
+			return responses(answer), nil
+		}
+		expect := func(want ...upstream) {
+			t.Helper()
+			dials = nil
+			expectReply(t, s, q, answer)
+			synctest.Wait()
+			if !slices.EqualFunc(dials, want, func(addr string, u upstream) bool { return addr == u.addr.String() }) {
+				t.Fatal(dials)
+			}
+		}
+		expect(first, second)
+		clock.Advance(failureMemory - 1)
+		expect(second)
+		// Still down: one query finds out, and the memory starts again.
+		clock.Advance(1)
+		expect(first, second)
+		expect(second)
+		down = false
+		clock.Advance(failureMemory)
+		expect(first)
+		expect(first)
+	})
+}
+
+// Only one query at a time waits for a server that may still be down.
+func TestForwardPreferenceSingleProbe(t *testing.T) {
+	t.Parallel()
+	var clock timeshim.Fake
+	first, second := forwardServer(2), forwardServer(3)
+	o := serverOrder{clock: &clock, failed: make(map[upstream]time.Time)}
+	servers := []upstream{first, second}
+	o.record(first, false)
+	clock.Advance(failureMemory)
+	if got := o.preferred(servers); !slices.Equal(got, servers) {
+		t.Fatal(got)
+	}
+	if got := o.preferred(servers); got[0] != second {
+		t.Fatal(got)
+	}
+	// The probe ended without a verdict.
+	clock.Advance(upstreamTimeout)
+	if got := o.preferred(servers); got[0] != first {
+		t.Fatal(got)
+	}
+	o.record(first, true)
+	if got := o.preferred(servers); !slices.Equal(got, servers) {
+		t.Fatal(got)
+	}
+}
+
+func TestForwardServerFailure(t *testing.T) {
+	t.Parallel()
+	first, second := forwardServer(2), forwardServer(3)
+	q, answer := forwardMessages(t)
+	x, _, _ := ParseQuery(q)
+	servfail, refused, good := Reply(x, RCodeServFail, nil), Reply(x, RCodeRefused, nil), Reply(x, RCodeOK, nil)
+	for _, test := range []struct {
+		name               string
+		one, two, expected []byte
+		dials              int
+	}{
+		{"server failure", servfail, good, good, 2},
+		{"refused", refused, good, good, 2},
+		{"no such name", answer, good, answer, 1},
+		{"all fail", refused, servfail, refused, 2},
+		{"rest down", servfail, nil, servfail, 2},
+		{"first down", nil, servfail, servfail, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := forwardSystem(t, func(context.Context) ([]dnsRoute, error) { return defaultRoutes(first, second), nil })
+			dials := 0
+			s.dial = func(_ context.Context, _, addr, _ string) (net.Conn, error) {
+				dials++
+				b := test.one
+				if addr == second.addr.String() {
+					b = test.two
+				}
+				if b == nil {
+					return nil, io.ErrClosedPipe
+				}
+				return responses(bytes.Clone(b)), nil
+			}
+			expectReply(t, s, q, test.expected)
+			if dials != test.dials {
+				t.Fatal(dials)
+			}
+		})
+	}
 }
 
 func TestForwardReplyMatching(t *testing.T) {

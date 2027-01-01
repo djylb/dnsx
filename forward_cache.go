@@ -1,7 +1,6 @@
 package dnsx
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net/netip"
@@ -15,6 +14,10 @@ import (
 // Allow one server timeout between routine probes. This amortizes process
 // startup over bursts while keeping discovery on the scale of DNS failover.
 const routeLifetime = upstreamTimeout
+
+// A server that failed comes after the others for this long. Then the order
+// of the system counts again.
+const failureMemory = 30 * time.Second
 
 type routeCache struct {
 	clock    timeshim.Clock
@@ -64,7 +67,7 @@ func (c *routeCache) publish(routes []dnsRoute) {
 	if c.latest != nil && slices.EqualFunc(c.latest.routes, routes, sameRoute) {
 		order = c.latest.order
 	} else {
-		order = &serverOrder{rank: make(map[upstream]int64)}
+		order = &serverOrder{clock: c.clock, failed: make(map[upstream]time.Time)}
 	}
 	c.latest = &routeSnapshot{routes: routes, expires: c.clock.Now().Add(routeLifetime), order: order}
 }
@@ -161,11 +164,11 @@ func (c *routeCache) close() {
 	}
 }
 
-// Rank only servers in the best matching domain. Successful servers come
-// first in recency order, then untried servers, then failures.
+// serverOrder keeps the order of the system, except that servers which failed
+// lately come last.
 type serverOrder struct {
-	rank   map[upstream]int64
-	serial int64
+	clock  timeshim.Clock
+	failed map[upstream]time.Time // when to ask the server in its turn again
 	mu     sync.Mutex
 }
 
@@ -173,20 +176,32 @@ func (o *serverOrder) preferred(servers []upstream) []upstream {
 	if len(servers) <= 1 {
 		return servers
 	}
-	result := slices.Clone(servers)
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	slices.SortStableFunc(result, func(a, b upstream) int { return cmp.Compare(o.rank[b], o.rank[a]) })
-	return result
+	now := o.clock.Now()
+	result := make([]upstream, 0, len(servers))
+	var last []upstream
+	for _, server := range servers {
+		until, failed := o.failed[server]
+		if failed && now.Before(until) {
+			last = append(last, server)
+			continue
+		}
+		if failed {
+			// This query finds out. Others need not wait for the same timeout.
+			o.failed[server] = now.Add(upstreamTimeout)
+		}
+		result = append(result, server)
+	}
+	return append(result, last...)
 }
 
 func (o *serverOrder) record(server upstream, success bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if success {
-		o.serial++
-		o.rank[server] = o.serial
+		delete(o.failed, server)
 	} else {
-		o.rank[server] = -1
+		o.failed[server] = o.clock.Now().Add(failureMemory)
 	}
 }

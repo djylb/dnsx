@@ -149,25 +149,44 @@ func (s *System) forwardVia(ctx context.Context, f *routeCache, name string, mes
 	return s.tryServers(ctx, f, next.order, updated, message)
 }
 
+// tryServers returns the first answer. A server that cannot or will not
+// answer the question leaves it to the next one, but its reply counts if no
+// other server does better.
 func (s *System) tryServers(ctx context.Context, f *routeCache, order *serverOrder, servers []upstream, message []byte) ([]byte, error) {
+	var refusal []byte
 	var err error
 	for _, server := range order.preferred(servers) {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("forward: %w", ctx.Err())
+			break
 		}
 		try, cancel := timeshim.WithTimeout(ctx, f.clock, upstreamTimeout)
 		var b []byte
 		b, err = server.exchange(try, s.dial, message)
 		cancel()
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("forward: %w", ctx.Err())
+			break
 		}
 		order.record(server, err == nil)
-		if err == nil {
+		switch {
+		case err != nil:
+		case !declined(b):
 			return b, nil
+		case refusal == nil:
+			refusal = b
 		}
 	}
+	if refusal != nil {
+		return refusal, nil
+	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("forward: %w", ctx.Err())
+	}
 	return nil, fmt.Errorf("dnsx: forward query: %w", err)
+}
+
+func declined(reply []byte) bool {
+	code := RCode(reply[3] & rcodeMask)
+	return code == RCodeServFail || code == RCodeRefused
 }
 
 func (s upstream) exchange(ctx context.Context, dial upstreamDial, q []byte) ([]byte, error) {
