@@ -160,69 +160,88 @@ func TestResolverFileRewrite(t *testing.T) {
 	})
 }
 
+// fileConflict plays another writer of the resolver file.
+type fileConflict struct {
+	file         fileFixture
+	system       *System
+	foreign, own string
+}
+
+func (c *fileConflict) held(t *testing.T) bool {
+	t.Helper()
+	return strings.HasPrefix(c.file.read(t), c.own)
+}
+
+func (c *fileConflict) signaled() bool {
+	select {
+	case <-c.system.ResolvConf():
+		return true
+	default:
+		return false
+	}
+}
+
+// lose takes the file, or the repair after a pause, away.
+func (c *fileConflict) lose(t *testing.T) {
+	t.Helper()
+	c.file.write(t, c.foreign)
+	c.file.tick()
+	if c.held(t) || !c.signaled() {
+		t.Fatal("conflict not reported", c.file.read(t))
+	}
+}
+
+// pause checks that the file stays alone for all of d, whoever asks.
+func (c *fileConflict) pause(t *testing.T, d time.Duration) {
+	t.Helper()
+	for range d/routeLifetime - 1 {
+		c.file.tick()
+		if c.held(t) || c.signaled() {
+			t.Fatal("repaired or reported during the pause")
+		}
+	}
+	if err := c.install(t); !errors.Is(err, ErrResolvConfConflict) {
+		t.Fatal(err)
+	}
+	c.file.tick()
+	if !c.held(t) || !c.signaled() {
+		t.Fatal("not repaired after the pause", c.file.read(t))
+	}
+}
+
+func (c *fileConflict) install(t *testing.T) error {
+	t.Helper()
+	_, err := c.system.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}})
+	return err
+}
+
 func TestResolverFileConflictExpires(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		f := newFileFixture(t, serverLine(dnsLinkAddress(1)))
-		s := f.start(t, ownTag, resolverLoopback())
-		foreign, own := serverLine(dnsLinkAddress(2)), serverLine(resolverLoopback())
-		held := func() bool { return strings.HasPrefix(f.read(t), own) }
-		signaled := func() bool {
-			select {
-			case <-s.ResolvConf():
-				return true
-			default:
-				return false
-			}
-		}
-		// Lose the file, or the repair after a pause, to another writer.
-		lose := func() {
-			t.Helper()
-			f.write(t, foreign)
-			f.tick()
-			if held() || !signaled() {
-				t.Fatal("conflict not reported", f.read(t))
-			}
-		}
-		// The file stays alone for the whole pause, whoever asks.
-		pause := func(d time.Duration) {
-			t.Helper()
-			for range d/routeLifetime - 1 {
-				f.tick()
-				if held() || signaled() {
-					t.Fatal("repaired or reported during the pause")
-				}
-			}
-			if _, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}}); !errors.Is(err, ErrResolvConfConflict) {
-				t.Fatal(err)
-			}
-			f.tick()
-			if !held() || !signaled() {
-				t.Fatal("not repaired after the pause", f.read(t))
-			}
-		}
-		f.write(t, foreign)
+		c := fileConflict{f, f.start(t, ownTag, resolverLoopback()), serverLine(dnsLinkAddress(2)), serverLine(resolverLoopback())}
+		f.write(t, c.foreign)
 		f.tick()
 		for d := conflictPause; d < 2*conflictPauseMax; d *= 2 {
-			lose()
-			pause(min(d, conflictPauseMax))
+			c.lose(t)
+			c.pause(t, min(d, conflictPauseMax))
 		}
-		lose()
-		pause(conflictPauseMax)
+		c.lose(t)
+		c.pause(t, conflictPauseMax)
 		// The caller sees the repair, and the file is still watched.
-		if _, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}}); err != nil {
+		if err := c.install(t); err != nil {
 			t.Fatal(err)
 		}
 		// Peace for as long as the last pause starts over.
 		f.clock.Advance(conflictPauseMax)
 		synctest.Wait()
-		f.write(t, foreign)
+		f.write(t, c.foreign)
 		f.tick()
-		if !held() {
+		if !c.held(t) {
 			t.Fatal("no longer watched")
 		}
-		lose()
-		pause(conflictPause)
+		c.lose(t)
+		c.pause(t, conflictPause)
 	})
 }
 

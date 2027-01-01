@@ -98,41 +98,62 @@ func TestStrictTLS(t *testing.T) {
 // servers may then be asked without TLS, and still in time.
 func TestForwardSilentTLS(t *testing.T) {
 	t.Parallel()
-	for _, opportunistic := range []bool{true, false} {
+	t.Run("opportunistic", func(t *testing.T) {
+		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			server := upstream{addr: netip.AddrPortFrom(dnsLinkAddress(2), 0), encrypted: true, opportunistic: opportunistic}
-			s, clock := forwardSystem(t, func(context.Context) ([]dnsRoute, error) { return defaultRoutes(server), nil })
-			q, answer := forwardMessages(t)
-			var networks []string
-			s.dial = func(ctx context.Context, network, _, _ string) (net.Conn, error) {
-				networks = append(networks, network)
-				if network == upstreamUDP {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					return responses(answer), nil
-				}
-				client, peer := net.Pipe()
-				go func() { _, _ = io.Copy(io.Discard, peer) }()
-				go func() {
-					defer func() { _ = peer.Close() }()
-					for range 4 {
-						synctest.Wait()
-						clock.Advance(upstreamTimeout / 4)
-					}
-				}()
-				return client, nil
+			r := forwardSilentTLS(t, true)
+			if r.err != nil || !r.answered || !slices.Equal(r.networks, []string{upstreamTCP, upstreamUDP}) {
+				t.Errorf("%+v", r)
 			}
-			start := clock.Now()
-			got, err := s.Forward(t.Context(), q)
-			if opportunistic {
-				if err != nil || !bytes.Equal(got, answer) || !slices.Equal(networks, []string{upstreamTCP, upstreamUDP}) {
-					t.Error(got, networks, err)
-				}
-			} else if err == nil || slices.Contains(networks, upstreamUDP) || clock.Now().Sub(start) < upstreamTimeout {
-				t.Error("strict TLS:", got, networks, err, clock.Now().Sub(start))
-			}
-			time.Sleep(time.Second) // for the clock to finish
 		})
+	})
+	t.Run("strict", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			r := forwardSilentTLS(t, false)
+			if r.err == nil || slices.Contains(r.networks, upstreamUDP) || r.took < upstreamTimeout {
+				t.Errorf("%+v", r)
+			}
+		})
+	})
+}
+
+type silentTLS struct {
+	err      error
+	networks []string
+	took     time.Duration
+	answered bool
+}
+
+// forwardSilentTLS asks a server whose TLS port accepts and never answers.
+func forwardSilentTLS(t *testing.T, opportunistic bool) silentTLS {
+	t.Helper()
+	var r silentTLS
+	server := upstream{addr: netip.AddrPortFrom(dnsLinkAddress(2), 0), encrypted: true, opportunistic: opportunistic}
+	s, clock := forwardSystem(t, func(context.Context) ([]dnsRoute, error) { return defaultRoutes(server), nil })
+	q, answer := forwardMessages(t)
+	s.dial = func(ctx context.Context, network, _, _ string) (net.Conn, error) {
+		r.networks = append(r.networks, network)
+		if network == upstreamUDP {
+			if context.Cause(ctx) != nil {
+				return nil, io.ErrClosedPipe // asked too late
+			}
+			return responses(answer), nil
+		}
+		client, peer := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, peer) }()
+		go func() {
+			defer func() { _ = peer.Close() }()
+			for range 4 {
+				synctest.Wait()
+				clock.Advance(upstreamTimeout / 4)
+			}
+		}()
+		return client, nil
 	}
+	start := clock.Now()
+	got, err := s.Forward(t.Context(), q)
+	r.err, r.took, r.answered = err, clock.Now().Sub(start), bytes.Equal(got, answer)
+	time.Sleep(time.Second) // for the clock to finish
+	return r
 }

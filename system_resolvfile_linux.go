@@ -39,8 +39,8 @@ type resolvFile struct {
 	addr                 netip.Addr
 	lastRepair           time.Time
 	resume               time.Time // end of the latest pause
-	pause                time.Duration
 	path, ns, tag        string
+	pause                time.Duration
 	mu                   sync.Mutex
 	conflict, registered bool
 }
@@ -290,7 +290,7 @@ func (d *resolvFile) giveWay(now time.Time) {
 	if d.pause == 0 || now.Sub(d.resume) > d.pause {
 		d.pause = conflictPause
 	} else {
-		d.pause = min(2*d.pause, conflictPauseMax)
+		d.pause = min(d.pause+d.pause, conflictPauseMax)
 	}
 	d.conflict, d.resume = true, now.Add(d.pause)
 }
