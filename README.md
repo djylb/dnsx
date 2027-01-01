@@ -30,7 +30,8 @@ What it takes care of:
   process that crashed.
 - **Other programs.** `Install` reports rules that compete for the same names.
 - **Forwarding.** If you register the root, queries you decline go to the
-  original servers on their original interfaces.
+  original servers on their original interfaces. A server that only forwards
+  back to you is left out.
 - **Addresses.** A pool gives each of your services a stable 127.x address.
 
 ```sh

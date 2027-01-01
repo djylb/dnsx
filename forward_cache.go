@@ -15,6 +15,13 @@ import (
 // startup over bursts while keeping discovery on the scale of DNS failover.
 const routeLifetime = upstreamTimeout
 
+const (
+	// With reports of the system the age is only for one that went missing.
+	followedLifetime = time.Minute
+	// The system reports one change in several steps.
+	changeSettle = 100 * time.Millisecond
+)
+
 // A server that failed comes after the others for this long. Then the order
 // of the system counts again.
 const failureMemory = 30 * time.Second
@@ -24,11 +31,17 @@ type routeCache struct {
 	lookup  func(context.Context) ([]dnsRoute, error)
 	latest  *routeSnapshot
 	pending *routeRefresh
+	// spawn runs work that ends with the cache; stop waits for it.
+	spawn func(func(context.Context))
+	stop  func()
 
 	listener netip.AddrPort
 
 	mu     sync.Mutex
 	closed bool
+	// followed: the system reports changes, so that age alone ends nothing
+	// but after followedLifetime.
+	followed bool
 }
 
 type routeSnapshot struct {
@@ -48,13 +61,74 @@ type routeRefresh struct {
 // no snapshot, so the first queries share a fresh attempt.
 func (s *System) prepareRoutes(ctx context.Context, f forwarding, port uint16) *routeCache {
 	c := &routeCache{clock: timeshim.Or(s.clock), lookup: f.lookup, listener: netip.AddrPortFrom(s.addr, port)}
+	c.start(context.WithoutCancel(ctx))
 	if f.watch != nil {
 		c.publish(nil)
 		f.watch(c)
 	} else if routes, err := c.lookup(ctx); err == nil {
 		c.publish(routes)
 	}
+	if f.notify != nil {
+		c.spawn(func(ctx context.Context) { c.follow(ctx, f.notify) })
+	}
 	return c
+}
+
+func (c *routeCache) start(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	var work sync.WaitGroup
+	c.spawn = func(f func(context.Context)) { work.Go(func() { f(ctx) }) }
+	c.stop = func() {
+		cancel()
+		work.Wait()
+	}
+}
+
+// follow keeps the routes current while the system reports its changes. In
+// between they count as fresh. Several changes at once take one look.
+func (c *routeCache) follow(ctx context.Context, notify func(context.Context, func()) error) {
+	events := make(chan struct{}, 1)
+	c.spawn(func(ctx context.Context) { c.lookAgain(ctx, events) })
+	event := func() {
+		select {
+		case events <- struct{}{}:
+		default:
+		}
+	}
+	for ctx.Err() == nil {
+		c.setFollowed(true)
+		event() // what changed before the watch began
+		_ = notify(ctx, event)
+		c.setFollowed(false)
+		_ = timeshim.Sleep(ctx, c.clock, failureMemory)
+	}
+}
+
+func (c *routeCache) lookAgain(ctx context.Context, events <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-events:
+		}
+		if timeshim.Sleep(ctx, c.clock, changeSettle) != nil {
+			return
+		}
+		select {
+		case <-events: // this look covers it
+		default:
+		}
+		c.mu.Lock()
+		current := c.latest
+		c.mu.Unlock()
+		_, _ = c.snapshot(ctx, current)
+	}
+}
+
+func (c *routeCache) setFollowed(on bool) {
+	c.mu.Lock()
+	c.followed = on
+	c.mu.Unlock()
 }
 
 func sameRoute(a, b dnsRoute) bool {
@@ -68,9 +142,13 @@ func (c *routeCache) publish(routes []dnsRoute) {
 	if c.latest != nil && slices.EqualFunc(c.latest.routes, routes, sameRoute) {
 		order = c.latest.order
 	} else {
-		order = &serverOrder{clock: c.clock, failed: make(map[upstream]time.Time)}
+		order = &serverOrder{clock: c.clock, failed: make(map[upstream]time.Time), loops: newLoopGuard(c.clock)}
 	}
-	c.latest = &routeSnapshot{routes: routes, expires: c.clock.Now().Add(routeLifetime), order: order}
+	lifetime := routeLifetime
+	if c.followed {
+		lifetime = followedLifetime
+	}
+	c.latest = &routeSnapshot{routes: routes, expires: c.clock.Now().Add(lifetime), order: order}
 }
 
 // Called with mu held.
@@ -163,11 +241,13 @@ func (c *routeCache) close() {
 		p.cancel()
 		<-p.done
 	}
+	c.stop()
 }
 
 // serverOrder keeps the order of the system, except that servers which failed
 // lately come last.
 type serverOrder struct {
+	loops  *loopGuard
 	clock  timeshim.Clock
 	failed map[upstream]time.Time // when to ask the server in its turn again
 	mu     sync.Mutex

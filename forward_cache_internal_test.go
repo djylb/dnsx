@@ -288,7 +288,9 @@ func TestForwardConcurrentFailure(t *testing.T) {
 		synctest.Wait()
 		close(release)
 		synctest.Wait()
-		if calls.Load() != 2 || dials.Load() != queries {
+		// The copies may have started one probe for a loop.
+		probes := len(probeSuffixes(otherZone))
+		if n := int(dials.Load()); calls.Load() != 2 || n < queries || n > queries+probes {
 			t.Fatal("unchanged servers retried", calls.Load(), dials.Load())
 		}
 	})

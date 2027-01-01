@@ -1,8 +1,11 @@
 package dnsx
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"strings"
@@ -18,9 +21,38 @@ func newSystemDNS(c SystemConfig) (*System, error) {
 		d.store = &dynamicStore{
 			run: scutil,
 			dns: func(ctx context.Context) (string, error) { return scutil(ctx, "") },
+
+			changed: watchStore,
 		}
 	}
 	return &System{driver: d}, nil
+}
+
+// watchStore follows the store through a child that ends with its input, so
+// also with this process.
+func watchStore(ctx context.Context, changed func()) error {
+	cmd := exec.CommandContext(ctx, "scutil")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("watch DNS settings: %w", err)
+	}
+	defer func() { _ = in.Close() }()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("watch DNS settings: %w", err)
+	}
+	if err = cmd.Start(); err != nil {
+		return fmt.Errorf("watch DNS settings: %w", err)
+	}
+	_, err = io.WriteString(in, "n.add State:/Network/Global/DNS\nn.add State:/Network/Service/[^/]+/DNS pattern\nn.add Setup:/Network/Service/[^/]+/DNS pattern\nn.watch\n")
+	rows := bufio.NewScanner(out)
+	for err == nil && rows.Scan() {
+		changed()
+	}
+	if err = errors.Join(err, rows.Err(), cmd.Wait()); err != nil {
+		return fmt.Errorf("watch DNS settings: %w", err)
+	}
+	return io.ErrUnexpectedEOF
 }
 
 func scutil(ctx context.Context, in string) (string, error) {

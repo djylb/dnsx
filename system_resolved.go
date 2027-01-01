@@ -425,6 +425,7 @@ func resolvedServers(values []string, link string, protocols []string) []upstrea
 func resolvedRoute(fields map[string][]string, link string) dnsRoute {
 	protocols := statusProtocols(fields)
 	route := dnsRoute{defaultRoute: link == "" || slices.Contains(protocols, "+DefaultRoute") || slices.Contains(fields["Default Route"], "yes")}
+	route.reserve = !route.defaultRoute && !slices.ContainsFunc(fields["DNS Domain"], func(d string) bool { return strings.HasPrefix(d, "~") })
 	for _, domain := range fields["DNS Domain"] {
 		route.domains = append(route.domains, systemDomain(strings.TrimPrefix(domain, "~")))
 	}

@@ -77,11 +77,13 @@ type SystemDNS interface {
 }
 
 // Overlap reports a competing registration for a requested suffix: another link
-// with the domain on Linux, or on Windows an NRPT rule for the same or a more
-// specific name. The rules are installed all the same.
+// with the domain on Linux, on Windows an NRPT rule for the same or a more
+// specific name, and on macOS a service with the domain or the resolver file of
+// another program. The rules are installed all the same, except for a suffix
+// with such a file: it stays with the other program.
 type Overlap struct {
 	Suffix string // Normalized requested suffix.
-	Other  string // Link name or NRPT rule name.
+	Other  string // Link name, server, NRPT rule name or path of the file.
 	Domain string // Competing suffix.
 }
 
@@ -108,10 +110,15 @@ type InstallOptions struct {
 // original resolver set is empty. ListenLocal translates forwarding errors
 // into SERVFAIL.
 //
-// System reads the original resolvers when Install begins and again in the
-// background once the list is two seconds old and a query comes. It asks one
-// server at a time and prefers those that answered. If all fail, it reads the
-// list again and repeats the query once if the servers changed.
+// System reads the original resolvers when Install begins and again when the
+// system reports a change, or else in the background once the list is two
+// seconds old and a query comes. It asks one server at a time and prefers those
+// that answered. If all fail, it reads the list again and repeats the query
+// once if the servers changed.
+//
+// A server that forwards to this listener is left out for the names it sends
+// back, as [System.Loops] reports. If there is no other server for them, the
+// query fails at once with ErrForwardLoop.
 type SystemForwarder interface {
 	Forward(ctx context.Context, message []byte) ([]byte, error)
 }

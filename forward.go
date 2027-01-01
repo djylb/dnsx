@@ -41,6 +41,9 @@ type forwarding struct {
 	watch   func(*routeCache)
 	changes <-chan struct{}
 	lookup  func(context.Context) ([]dnsRoute, error)
+	// notify tells when to look again, in place of the age of the routes. It
+	// returns when it cannot, or after ctx.
+	notify func(ctx context.Context, changed func()) error
 	// setPort chooses the port that later rules name. Nil means always 53.
 	setPort      func(uint16)
 	root, global bool
@@ -60,18 +63,27 @@ type dnsRoute struct {
 	domains      []string
 	servers      []upstream
 	defaultRoute bool
+	// reserve marks servers that the system asks only for one interface. They
+	// stand in where the others forward back here.
+	reserve bool
 }
 
+// Ranks of a match. That of a suffix grows with its length.
+const (
+	reserveRank = -1
+	rootRank    = 1
+)
+
 func (r dnsRoute) match(name string) int {
-	best := -1
+	best := reserveRank
 	if r.defaultRoute {
 		best = 0
 	}
 	for _, domain := range r.domains {
 		if domain == "." {
-			best = max(best, 1)
+			best = max(best, rootRank)
 		} else if name == domain || strings.HasSuffix(name, "."+domain) {
-			best = max(best, 1+len(domain))
+			best = max(best, rootRank+len(domain))
 		}
 	}
 	return best
@@ -83,12 +95,13 @@ func (s upstream) listensAt(listener netip.AddrPort) bool {
 		(s.addr.Port() == listener.Port() || s.addr.Port() == 0 && listener.Port() == dnsPort)
 }
 
-func selectServers(routes []dnsRoute, name string, listener netip.AddrPort) []upstream {
-	var result []upstream
-	best := 0
+// rankServers sorts the servers for the name by how well their route matches.
+func rankServers(routes []dnsRoute, name string, listener netip.AddrPort) (map[int][]upstream, int) {
+	ranks := make(map[int][]upstream)
+	best := reserveRank
 	for _, r := range routes {
-		score := r.match(name)
-		if score < best {
+		rank := r.match(name)
+		if rank == reserveRank && !r.reserve {
 			continue
 		}
 		for _, s := range r.servers {
@@ -96,18 +109,33 @@ func selectServers(routes []dnsRoute, name string, listener netip.AddrPort) []up
 			if !a.IsValid() || a.IsUnspecified() || s.listensAt(listener) {
 				continue
 			}
-			if score > best {
-				best = score
-				result = nil
-			}
 			if a.IsLoopback() {
 				s.addr = netip.AddrPortFrom(a, s.addr.Port())
 				s.link = ""
 			}
-			result = append(result, s)
+			ranks[rank] = append(ranks[rank], s)
+			best = max(best, rank)
 		}
 	}
-	return result
+	return ranks, best
+}
+
+// selectServers returns the servers of the best matching route. Names under a
+// suffix of their own stay with its servers. For the others, servers that
+// skip leaves out make room for those of lesser routes. The second result
+// reports that it left out any.
+func selectServers(routes []dnsRoute, name string, listener netip.AddrPort, skip func(upstream) bool) ([]upstream, bool) {
+	ranks, best := rankServers(routes, name, listener)
+	skipped := false
+	for rank := best; rank > reserveRank || rank == reserveRank && skipped; rank-- {
+		all := ranks[rank]
+		kept := slices.DeleteFunc(slices.Clone(all), func(s upstream) bool { return skip != nil && skip(s) })
+		skipped = skipped || len(kept) < len(all)
+		if len(kept) > 0 || rank > rootRank {
+			return kept, skipped
+		}
+	}
+	return nil, skipped
 }
 
 // Forward asks the current upstreams outside the registration, on their
@@ -126,58 +154,73 @@ func (s *System) Forward(ctx context.Context, message []byte) ([]byte, error) {
 	if code != RCodeOK {
 		return Reply(x, code, nil), nil
 	}
-	b, err := s.forwardVia(ctx, f, x.Name, message)
+	b, err := s.forwardVia(ctx, f, x, message)
 	if errors.Is(err, ErrClosed) {
 		return nil, nil // the registration ended
 	}
 	return b, err
 }
 
-func (s *System) forwardVia(ctx context.Context, f *routeCache, name string, message []byte) ([]byte, error) {
+func (s *System) forwardVia(ctx context.Context, f *routeCache, x Query, message []byte) ([]byte, error) {
 	snap, err := f.snapshot(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	servers := selectServers(snap.routes, name, f.listener)
-	if len(servers) == 0 {
-		return nil, ErrNoUpstream
+	if snap.order.loops.returned(x.Name) {
+		return Reply(x, RCodeNXDomain, nil), nil
 	}
-	b, err := s.tryServers(ctx, f, snap.order, servers, message)
-	if err == nil {
-		return b, nil
+	b, servers, err := s.askUpstreams(ctx, f, snap, x, message, nil)
+	if err == nil || len(servers) == 0 {
+		return b, err
 	}
 	next, refreshErr := f.snapshot(ctx, snap)
 	if refreshErr != nil {
 		return nil, refreshErr
 	}
-	updated := selectServers(next.routes, name, f.listener)
-	if len(updated) == 0 {
-		return nil, ErrNoUpstream
-	}
-	if slices.Equal(servers, updated) {
+	b, _, again := s.askUpstreams(ctx, f, next, x, message, servers)
+	if again != nil && errors.Is(again, errSameServers) {
 		return nil, err
 	}
-	return s.tryServers(ctx, f, next.order, updated, message)
+	return b, again
+}
+
+var errSameServers = errors.New("dnsx: no other upstream")
+
+// askUpstreams asks the servers for the name, and others when these turn out
+// to forward back here. It returns the servers asked last, and does not repeat
+// the query to those in tried.
+func (s *System) askUpstreams(ctx context.Context, f *routeCache, snap *routeSnapshot, x Query, message []byte, tried []upstream) ([]byte, []upstream, error) {
+	loops := snap.order.loops
+	for {
+		servers, skipped := selectServers(snap.routes, x.Name, f.listener, func(s upstream) bool { return loops.blocked(s, x.Name) })
+		switch {
+		case len(servers) == 0 && skipped:
+			return nil, nil, loopError(x.Name)
+		case len(servers) == 0:
+			return nil, nil, ErrNoUpstream
+		case slices.Equal(servers, tried):
+			return nil, nil, errSameServers
+		}
+		b, err := s.tryServers(ctx, f, snap.order, servers, x, message)
+		if err == nil || !errors.Is(err, ErrForwardLoop) {
+			return b, servers, err
+		}
+		tried = nil // the next round has fewer of them
+	}
 }
 
 // tryServers returns the first answer. A server that cannot or will not
 // answer the question leaves it to the next one, but its reply counts if no
 // other server does better.
-func (s *System) tryServers(ctx context.Context, f *routeCache, order *serverOrder, servers []upstream, message []byte) ([]byte, error) {
+func (s *System) tryServers(ctx context.Context, f *routeCache, order *serverOrder, servers []upstream, x Query, message []byte) ([]byte, error) {
 	var refusal []byte
 	var err error
 	for _, server := range order.preferred(servers) {
 		if ctx.Err() != nil {
 			break
 		}
-		try, cancel := timeshim.WithTimeout(ctx, f.clock, upstreamTimeout)
 		var b []byte
-		b, err = server.exchange(try, f.clock, s.dial, message)
-		cancel()
-		if ctx.Err() != nil {
-			break
-		}
-		order.record(server, err == nil)
+		b, err = s.askServer(ctx, f, order, server, x, message)
 		switch {
 		case err != nil:
 		case !declined(b):
@@ -193,6 +236,42 @@ func (s *System) tryServers(ctx context.Context, f *routeCache, order *serverOrd
 		return nil, fmt.Errorf("forward: %w", ctx.Err())
 	}
 	return nil, fmt.Errorf("dnsx: forward query: %w", err)
+}
+
+func (s *System) askServer(ctx context.Context, f *routeCache, order *serverOrder, server upstream, x Query, message []byte) ([]byte, error) {
+	loops := order.loops
+	suspect := func() { s.probeLoop(f, loops, server, x.Name) }
+	turn, leave := loops.enter(ctx, openKey{x.Name, server, x.Type}, suspect)
+	try, cancel := timeshim.WithTimeout(turn, f.clock, upstreamTimeout)
+	b, err := server.exchange(try, f.clock, s.dial, message)
+	cancel()
+	looped := errors.Is(context.Cause(turn), ErrForwardLoop)
+	repeated := leave()
+	answered := err == nil && !declined(b)
+	switch {
+	case ctx.Err() != nil:
+		return b, err
+	case looped && !answered:
+		return nil, loopError(x.Name)
+	case answered:
+		loops.answered(server, x.Name)
+	case repeated:
+		suspect()
+	}
+	order.record(server, err == nil)
+	return b, err
+}
+
+// probeLoop runs until the forwarding ends at the latest.
+func (s *System) probeLoop(f *routeCache, loops *loopGuard, server upstream, name string) {
+	if !loops.claim(server) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.closed {
+		f.spawn(func(ctx context.Context) { loops.probe(ctx, server, name, s.dial) })
+	}
 }
 
 func declined(reply []byte) bool {

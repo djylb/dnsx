@@ -54,10 +54,31 @@ func (d *resolverFiles) Open(_ context.Context, _ netip.Addr) (netip.Addr, error
 }
 
 func (d *resolverFiles) Install(ctx context.Context, suffixes []string) ([]Overlap, error) {
-	var root netip.AddrPort
+	report, err := d.installFiles(ctx, suffixes)
+	if err != nil {
+		return nil, err
+	}
+	if d.store != nil {
+		own, root := netip.AddrPortFrom(d.addr, d.port), netip.AddrPort{}
+		if slices.Contains(suffixes, ".") {
+			root = own
+		}
+		if err = d.store.update(ctx, strings.TrimPrefix(d.mark, resolverMarker), root); err != nil {
+			return nil, err
+		}
+		services, err := d.store.overlaps(ctx, suffixes, own)
+		if err != nil {
+			return nil, err
+		}
+		report = append(report, services...)
+	}
+	return report, d.removeExcept(ctx, suffixes, nil)
+}
+
+func (d *resolverFiles) installFiles(ctx context.Context, suffixes []string) ([]Overlap, error) {
+	var report []Overlap
 	for _, suffix := range suffixes {
 		if suffix == "." && d.store != nil {
-			root = netip.AddrPortFrom(d.addr, d.port)
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -66,16 +87,16 @@ func (d *resolverFiles) Install(ctx context.Context, suffixes []string) ([]Overl
 		if !validName(suffix) {
 			return nil, &FieldError{Field: "Suffixes", Err: errDNSSuffix}
 		}
-		if err := d.ensure(suffix); err != nil {
+		free, err := d.ensure(suffix)
+		if err != nil {
 			return nil, err
 		}
-	}
-	if d.store != nil {
-		if err := d.store.update(ctx, strings.TrimPrefix(d.mark, resolverMarker), root); err != nil {
-			return nil, err
+		if !free {
+			// The others work without it.
+			report = append(report, Overlap{Suffix: suffix, Other: filepath.Join(d.dir, suffix), Domain: suffix})
 		}
 	}
-	return nil, d.removeExcept(ctx, suffixes, nil)
+	return report, nil
 }
 
 func (d *resolverFiles) content() string {
@@ -86,27 +107,34 @@ func (d *resolverFiles) content() string {
 	return s
 }
 
-func (d *resolverFiles) ensure(suffix string) error {
+// ensure reports false for a suffix with a file of another program.
+func (d *resolverFiles) ensure(suffix string) (bool, error) {
 	mark, err := d.marker(suffix)
 	if errors.Is(err, fs.ErrNotExist) {
 		// Linking the completed file publishes atomically without overwriting.
-		return d.publish(suffix, os.Link)
+		err = d.publish(suffix, os.Link)
+		return !errors.Is(err, fs.ErrExist), ignoreExist(err)
 	}
-	if err != nil {
-		return err
-	}
-	if mark != d.mark {
-		return fmt.Errorf("resolver file for %s %w", suffix, errResolverFileOwned)
+	if err != nil || mark != d.mark {
+		return false, err
 	}
 	b, err := fs.ReadFile(os.DirFS(d.dir), suffix)
 	if err != nil {
-		return fmt.Errorf("read resolver file: %w", err)
+		return false, fmt.Errorf("read resolver file: %w", err)
 	}
 	if string(b) == d.content() {
-		return nil
+		return true, nil
 	}
 	// The instance's own file names another listener.
-	return d.publish(suffix, os.Rename)
+	return true, d.publish(suffix, os.Rename)
+}
+
+// ignoreExist passes over a file that another program made just before.
+func ignoreExist(err error) error {
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	return err
 }
 
 func (d *resolverFiles) publish(suffix string, move func(from, to string) error) error {

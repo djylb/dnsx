@@ -1,6 +1,7 @@
 package dnsx
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,8 +14,10 @@ import (
 const servicePrefix = "State:/Network/Service/dnsx-"
 
 type dynamicStore struct {
-	run func(context.Context, string) (string, error)
-	dns func(context.Context) (string, error)
+	// changed calls back after each change of the DNS settings until ctx ends.
+	changed func(ctx context.Context, changed func()) error
+	run     func(context.Context, string) (string, error)
+	dns     func(context.Context) (string, error)
 }
 
 func (d *resolverFiles) forwarding() forwarding {
@@ -22,6 +25,7 @@ func (d *resolverFiles) forwarding() forwarding {
 	if d.store != nil {
 		own := netip.AddrPortFrom(d.addr, d.port)
 		f.root = true
+		f.notify = d.store.changed
 		f.lookup = func(ctx context.Context) ([]dnsRoute, error) { return d.store.routes(ctx, own) }
 	}
 	return f
@@ -143,12 +147,49 @@ func (s *dynamicStore) routes(ctx context.Context, own netip.AddrPort) ([]dnsRou
 	}
 	// Some services appear only in the scoped view after adding the
 	// supplemental default. Use those when the first view has no upstream.
-	general, scoped, _ := strings.Cut(data, "DNS configuration (for scoped queries)")
+	general, scoped, _ := strings.Cut(data, scopedServices)
 	routes := serviceRoutes(general, listeners)
-	if len(selectServers(routes, "", own)) == 0 {
-		return append(routes, serviceRoutes(scoped, listeners)...), nil
+	services := serviceRoutes(scoped, listeners)
+	if servers, _ := selectServers(routes, "", own, nil); len(servers) > 0 {
+		for i := range services {
+			services[i].defaultRoute, services[i].reserve = false, true
+		}
 	}
-	return routes, nil
+	return append(routes, services...), nil
+}
+
+const scopedServices = "DNS configuration (for scoped queries)"
+
+// overlaps reports the services that take a wanted suffix as well. Those for
+// every name without a domain are the default of the system, unless they are
+// marked as an addition to it.
+func (s *dynamicStore) overlaps(ctx context.Context, want []string, own netip.AddrPort) ([]Overlap, error) {
+	if len(want) == 0 {
+		return nil, nil
+	}
+	data, err := s.dns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var report []Overlap
+	general, _, _ := strings.Cut(data, scopedServices)
+	for section := range strings.SplitSeq(general, "resolver #") {
+		route := serviceRoute(section)
+		if len(route.servers) == 0 || route.servers[0].listensAt(own) {
+			continue
+		}
+		domains := route.domains
+		if len(domains) == 0 && strings.Contains(section, "Supplemental") {
+			domains = []string{"."}
+		}
+		for _, domain := range domains {
+			if _, found := slices.BinarySearch(want, domain); found {
+				server := route.servers[0]
+				report = append(report, Overlap{Suffix: domain, Other: cmp.Or(server.link, server.addr.Addr().String()), Domain: domain})
+			}
+		}
+	}
+	return report, nil
 }
 
 func serviceRoutes(data string, listeners []netip.AddrPort) []dnsRoute {

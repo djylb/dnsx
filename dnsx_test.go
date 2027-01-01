@@ -153,7 +153,7 @@ func TestLoopbackLeaseHoldAndReload(t *testing.T) {
 	}
 }
 
-func TestResolverFilesRestoreAfterConflict(t *testing.T) {
+func TestResolverFilesConflict(t *testing.T) {
 	t.Parallel()
 	const foreignSuffix = "z.test"
 	dir := t.TempDir()
@@ -169,16 +169,27 @@ func TestResolverFilesRestoreAfterConflict(t *testing.T) {
 	if _, err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"old.test"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"new.test", foreignSuffix}}); err == nil {
-		t.Fatal("overwrote conflicting file")
+	report, err := s.Install(t.Context(), dnsx.InstallOptions{Suffixes: []string{"new.test", foreignSuffix}})
+	if err != nil || len(report) != 1 || report[0] != (dnsx.Overlap{Suffix: foreignSuffix, Other: foreign, Domain: foreignSuffix}) {
+		t.Fatal(report, err)
 	}
-	for path, present := range map[string]bool{"old.test": true, "new.test": false, foreignSuffix: true} {
-		_, err := os.Stat(filepath.Join(dir, path))
-		if present && err != nil || !present && !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s: %v", path, err)
-		}
+	if files := fileNames(t, dir); !slices.Equal(files, []string{"new.test", foreignSuffix}) {
+		t.Fatal(files)
 	}
 	checkResolverFilesCleanup(t, s, dir, foreignSuffix)
+}
+
+func fileNames(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = f.Name()
+	}
+	return names
 }
 
 func checkResolverFilesCleanup(t *testing.T, s *dnsx.System, dir, foreignSuffix string) {
