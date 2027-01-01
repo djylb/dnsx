@@ -254,6 +254,8 @@ func fakeStore(t *testing.T, step func(), owner *string) dynamicStore {
 		case in == "remove "+key+"\n":
 			*owner = ""
 			step()
+		case in == "notify "+rereadKey+"\n":
+			step()
 		default:
 			t.Fatal(in)
 		}

@@ -75,6 +75,7 @@ resolver #1
 		t.Fatalf("%+v, %v", got, err)
 	}
 	expectFiles(t, dir, map[string]string{held: string(foreign), shared: d.content(), free: d.content()})
+	services = ""
 	if err := s.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}

@@ -158,6 +158,40 @@ func (s *dynamicStore) routes(ctx context.Context, own netip.AddrPort) ([]dnsRou
 	return append(routes, services...), nil
 }
 
+// mDNSResponder keeps resolvers of its own under this key. A notice of it makes
+// the system build its DNS configuration again, with the resolver files.
+const rereadKey = "State:/Network/PrivateDNS"
+
+func (s *dynamicStore) reread(ctx context.Context) error {
+	output, err := s.run(ctx, "notify "+rereadKey+"\n")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(output) != "" {
+		return fmt.Errorf("dynamic store: %w: %s", ErrUnavailable, output)
+	}
+	return nil
+}
+
+// listed tells which of the domains the system still asks at their listener.
+func (s *dynamicStore) listed(ctx context.Context, listeners map[string]netip.AddrPort) (map[string]bool, error) {
+	data, err := s.dns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[string]bool)
+	for section := range strings.SplitSeq(data, "resolver #") {
+		route := serviceRoute(section)
+		for _, domain := range route.domains {
+			at, ok := listeners[domain]
+			if ok && slices.ContainsFunc(route.servers, func(u upstream) bool { return u.listensAt(at) }) {
+				found[domain] = true
+			}
+		}
+	}
+	return found, nil
+}
+
 const scopedServices = "DNS configuration (for scoped queries)"
 
 // overlaps reports the services that take a wanted suffix as well. Those for

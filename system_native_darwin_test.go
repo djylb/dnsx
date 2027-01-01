@@ -25,6 +25,9 @@ func nativeDNSReadback(ctx context.Context, t *testing.T, instance, suffix strin
 		if !os.IsNotExist(err) {
 			t.Fatalf("rule removal: %s (%v)", data, err)
 		}
+		if out, err = exec.CommandContext(ctx, "scutil", "--dns").CombinedOutput(); err != nil || strings.Contains(string(out), suffix) {
+			t.Fatalf("resolver still in use: %s (%v)", out, err)
+		}
 		return
 	}
 	if err != nil || !strings.Contains(string(data), "nameserver "+addr.String()) {

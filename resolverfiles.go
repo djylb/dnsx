@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const resolverFileMode = 0o644
@@ -20,12 +23,14 @@ const resolverMarker = "# dnsx:"
 // resolverFiles implements platforms that read per-suffix resolver files.
 type resolverFiles struct {
 	store  *dynamicStore
+	gone   map[string]netip.AddrPort // removed, not yet confirmed by the system
 	list   func(string) ([]os.DirEntry, error)
 	remove func(string) error
 	addr   netip.Addr
 	dir    string
 	mark   string
 	port   uint16
+	stale  bool // the system has not been told of the last change
 }
 
 func newResolverFiles(dir, mark string) *resolverFiles {
@@ -72,7 +77,10 @@ func (d *resolverFiles) Install(ctx context.Context, suffixes []string) ([]Overl
 		}
 		report = append(report, services...)
 	}
-	return report, d.removeExcept(ctx, suffixes, nil)
+	err = d.removeExcept(ctx, suffixes, nil)
+	// The system follows the directory too, but with a delay.
+	_ = d.reread(ctx)
+	return report, err
 }
 
 func (d *resolverFiles) installFiles(ctx context.Context, suffixes []string) ([]Overlap, error) {
@@ -154,6 +162,7 @@ func (d *resolverFiles) publish(suffix string, move func(from, to string) error)
 	if err := move(tmp.Name(), filepath.Join(d.dir, suffix)); err != nil {
 		return fmt.Errorf("publish resolver file: %w", err)
 	}
+	d.stale = true
 	return nil
 }
 
@@ -190,12 +199,12 @@ func (d *resolverFiles) sweep(ctx context.Context, reap reapFunc) error {
 	if d.store != nil {
 		err = d.store.sweep(ctx, reap)
 	}
-	return errors.Join(err, d.removeExcept(ctx, nil, reap))
+	return errors.Join(err, d.removeExcept(ctx, nil, reap), d.confirmRemoval(ctx))
 }
 
 func (d *resolverFiles) Close(ctx context.Context) error {
 	_, err := d.Install(ctx, nil)
-	return err
+	return errors.Join(err, d.confirmRemoval(ctx))
 }
 
 func (d *resolverFiles) removeExcept(ctx context.Context, suffixes []string, reap reapFunc) error {
@@ -228,9 +237,8 @@ func (d *resolverFiles) removeFile(name string, reap reapFunc) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(d.dir, name)
 	if mark == d.mark {
-		return d.remove(path)
+		return d.drop(name)
 	}
 	tag, ok := strings.CutPrefix(mark, resolverMarker)
 	if !ok || reap == nil {
@@ -243,6 +251,88 @@ func (d *resolverFiles) removeFile(name string, reap reapFunc) error {
 		if readErr != nil || current != mark {
 			return readErr
 		}
-		return d.remove(path)
+		return d.drop(name)
 	})
+}
+
+func (d *resolverFiles) drop(name string) error {
+	entry, err := fs.ReadFile(os.DirFS(d.dir), name)
+	if err != nil {
+		return fmt.Errorf("read resolver file: %w", err)
+	}
+	if err := d.remove(filepath.Join(d.dir, name)); err != nil {
+		return err
+	}
+	d.stale = true
+	if at := namedListener(string(entry)); at.IsValid() {
+		if d.gone == nil {
+			d.gone = make(map[string]netip.AddrPort)
+		}
+		d.gone[name] = at
+	}
+	return nil
+}
+
+// namedListener returns the address that a resolver file names.
+func namedListener(entry string) netip.AddrPort {
+	var addr netip.Addr
+	port := uint16(dnsPort)
+	for line := range strings.Lines(entry) {
+		field, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+		switch field {
+		case "nameserver":
+			addr, _ = netip.ParseAddr(value)
+		case "port":
+			if n, err := strconv.ParseUint(value, 10, 16); err == nil {
+				port = uint16(n)
+			}
+		}
+	}
+	return netip.AddrPortFrom(addr, port)
+}
+
+// reread has the system read the directory now.
+func (d *resolverFiles) reread(ctx context.Context) error {
+	if d.store == nil || !d.stale {
+		return nil
+	}
+	err := d.store.reread(ctx)
+	d.stale = err != nil
+	return err
+}
+
+const (
+	removalWait = 3 * time.Second
+	removalStep = 50 * time.Millisecond
+)
+
+// confirmRemoval returns once the system does not ask the listeners of
+// removed files anymore. A file of the same name that appeared since then
+// has its own owner.
+func (d *resolverFiles) confirmRemoval(ctx context.Context) error {
+	if d.store == nil || len(d.gone) == 0 {
+		return nil
+	}
+	told := d.reread(ctx)
+	ctx, cancel := context.WithTimeout(ctx, removalWait)
+	defer cancel()
+	for {
+		listed, err := d.store.listed(ctx, d.gone)
+		if err != nil {
+			return errors.Join(told, err)
+		}
+		maps.DeleteFunc(d.gone, func(name string, _ netip.AddrPort) bool {
+			_, statErr := os.Lstat(filepath.Join(d.dir, name))
+			return statErr == nil || !listed[name]
+		})
+		if len(d.gone) == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			names := slices.Sorted(maps.Keys(d.gone))
+			return errors.Join(told, fmt.Errorf("%w: the system still uses removed resolver files: %s", ErrUnavailable, strings.Join(names, ", ")))
+		case <-time.After(removalStep):
+		}
+	}
 }
