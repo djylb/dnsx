@@ -30,7 +30,8 @@ type ListenConfig[K loopbackKey] struct {
 	Loopbacks  *Loopbacks[K]
 	System     SystemDNS
 	Fallback   netip.Addr
-	// SystemPorts replaces Port while a System that can name a port is open.
+	// SystemPorts replaces Port while a System that can name a port is open;
+	// one that cannot is then served on 53.
 	// They are tried in order until one is free. Use it to leave port 53 of
 	// the adapter's address to other programs.
 	SystemPorts []uint16
@@ -202,6 +203,8 @@ func systemPorts[K loopbackKey](c *ListenConfig[K]) ([]uint16, error) {
 		if len(c.SystemPorts) > 0 {
 			return c.SystemPorts, nil
 		}
+	case len(c.SystemPorts) > 0:
+		return []uint16{dnsPort}, nil
 	case c.Port != dnsPort:
 		return nil, Errors{&FieldError{Field: "Port", Err: errSystemPort}}
 	}

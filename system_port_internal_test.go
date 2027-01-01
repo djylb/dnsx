@@ -146,12 +146,14 @@ func TestListenSystemPorts(t *testing.T) {
 	}
 	files := func() *resolverFiles { return newResolverFiles(t.TempDir(), resolverMarker+ownTag) }
 	for name, c := range map[string]systemPortCase{
-		"next port":   {driver: files(), ports: []uint16{5300, 5301, 5302}, busy: []uint16{5300}, tried: []uint16{5300, 5301}},
-		"all busy":    {driver: files(), ports: []uint16{5300, 5301}, busy: []uint16{5300, 5301}, tried: []uint16{5300, 5301}, want: ErrFixedLoopbackInUse},
-		"fixed port":  {driver: files(), port: 5300, tried: []uint16{5300}},
-		"portless":    {driver: portless{files()}, ports: []uint16{5300}, tried: []uint16{dnsPort}},
-		"unsupported": {driver: portless{files()}, port: 5300, want: errSystemPort},
-		"zero":        {driver: files(), ports: []uint16{0}, want: ErrInvalid},
+		"next port":       {driver: files(), ports: []uint16{5300, 5301, 5302}, busy: []uint16{5300}, tried: []uint16{5300, 5301}},
+		"all busy":        {driver: files(), ports: []uint16{5300, 5301}, busy: []uint16{5300, 5301}, tried: []uint16{5300, 5301}, want: ErrFixedLoopbackInUse},
+		"fixed port":      {driver: files(), port: 5300, tried: []uint16{5300}},
+		"portless":        {driver: portless{files()}, ports: []uint16{5300}, tried: []uint16{dnsPort}},
+		"no adapter port": {driver: portless{files()}, port: 5300, ports: []uint16{5300, 5301}, tried: []uint16{dnsPort}},
+		"same port":       {driver: files(), port: 5300, ports: []uint16{5300, 5301}, tried: []uint16{5300}},
+		"unsupported":     {driver: portless{files()}, port: 5300, want: errSystemPort},
+		"zero":            {driver: files(), ports: []uint16{0}, want: ErrInvalid},
 	} {
 		t.Run(name, func(t *testing.T) { t.Parallel(); listenSystemPorts(t, pool, c) })
 	}
