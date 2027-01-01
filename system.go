@@ -103,9 +103,14 @@ type InstallOptions struct {
 	// Port is the bound DNS port. Zero means 53. Another one requires
 	// SupportsPort.
 	Port uint16
+	// Forward keeps SystemForwarder available without "." as well, for queries
+	// that reach the program another way. It has no effect where the system
+	// does not support ".".
+	Forward bool
 }
 
-// SystemForwarder handles declined queries during global registration.
+// SystemForwarder handles declined queries during global registration, or as
+// InstallOptions.Forward asks.
 // Forward may run concurrently. It returns nil, nil when inactive, which
 // starts shortly after a registration ends, and ErrNoUpstream when the
 // original resolver set is empty. ListenLocal translates forwarding errors
@@ -330,7 +335,7 @@ func (s *System) Install(ctx context.Context, opts InstallOptions) ([]Overlap, e
 	}
 	slices.Sort(want)
 	want = slices.Compact(want)
-	return s.install(ctx, want, port)
+	return s.install(ctx, want, port, opts.Forward)
 }
 
 func (s *System) usePort(port uint16) {
@@ -339,7 +344,7 @@ func (s *System) usePort(port uint16) {
 	}
 }
 
-func (s *System) install(ctx context.Context, want []string, port uint16) ([]Overlap, error) {
+func (s *System) install(ctx context.Context, want []string, port uint16, forward bool) ([]Overlap, error) {
 	s.usePort(port)
 	f := s.driver.forwarding()
 	root := slices.Contains(want, ".")
@@ -347,7 +352,7 @@ func (s *System) install(ctx context.Context, want []string, port uint16) ([]Ove
 		s.usePort(cmp.Or(s.port, dnsPort))
 		return nil, ErrRootUnsupported
 	}
-	enable := f.enabled(root, want)
+	enable := f.enabled(root, want) || forward && f.root
 	wasActive := s.active.Load().live()
 	if enable {
 		s.startForwarding(ctx, f, port)

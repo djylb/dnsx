@@ -274,3 +274,36 @@ func TestStoreUpstreams(t *testing.T) {
 		t.Fatal(servers, err)
 	}
 }
+
+// Listeners outside the system's rules need the servers of the system, too.
+func TestForwardWithoutRoot(t *testing.T) {
+	t.Parallel()
+	var owner string
+	store := fakeStore(t, func() {}, &owner)
+	d := newResolverFiles(t.TempDir(), resolverMarker+ownTag)
+	d.store = &store
+	s := testSystem(d)
+	ctx := t.Context()
+	if _, err := s.Open(ctx, netip.IPv6Loopback()); err != nil {
+		t.Fatal(err)
+	}
+	store.dns = func(context.Context) (string, error) {
+		return fmt.Sprintf("resolver #1\n nameserver[0] : %s\nresolver #2\n domain : %s\n nameserver[0] : %s\n", dnsLinkAddress(2), otherZone, s.addr), nil
+	}
+	q, err := NewQuery(Question{Name: "example", Type: TypeA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := InstallOptions{Suffixes: []string{otherZone}, Forward: true}
+	if _, err = s.Install(ctx, opts); err != nil || owner != "" {
+		t.Fatal(owner, err)
+	}
+	checkDials(t, s, q, upstream{addr: netip.AddrPortFrom(dnsLinkAddress(2), dnsPort)})
+	opts.Forward = false
+	if _, err = s.Install(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	if s.active.Load().live() {
+		t.Fatal("still forwarding")
+	}
+}
