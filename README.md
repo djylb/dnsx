@@ -122,7 +122,8 @@ so original servers can receive private names and answer before the listener.
 Call `Sweep` before opening the listener and during removal. The adapter
 follows changes to the file while registered. If `System.ResolvConf()`
 signals a problem, repeat `Install` to read the error.
-`ErrResolvConfConflict` means another writer controls the file.
+`ErrResolvConfConflict` means another writer controls the file. The adapter
+leaves the file alone for a while, then tries again and signals the result.
 
 ## Good to know
 

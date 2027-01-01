@@ -18,6 +18,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// After losing a repair at once, leave the file to the other writer for a
+// while: a burst of changes when the network switches ends by itself. Each
+// further loss doubles the pause.
+const (
+	conflictPause    = 30 * time.Second
+	conflictPauseMax = 10 * time.Minute
+)
+
 // The ownership record travels with the file. The original is the remaining
 // text, including comments, whitespace and any edits made while we were up.
 // A new file from a network manager therefore never inherits an old backup.
@@ -30,6 +38,8 @@ type resolvFile struct {
 	stop, done           chan struct{}
 	addr                 netip.Addr
 	lastRepair           time.Time
+	resume               time.Time // end of the latest pause
+	pause                time.Duration
 	path, ns, tag        string
 	mu                   sync.Mutex
 	conflict, registered bool
@@ -78,7 +88,7 @@ func (d *resolvFile) Install(ctx context.Context, suffixes []string) ([]Overlap,
 }
 
 // Checking the path also catches a replaced link target and a rewritten
-// bind mount. Stop after losing a repair immediately to another writer.
+// bind mount. Report a conflict once, and its end.
 func (d *resolvFile) monitor(t *timeshim.Ticker) {
 	defer close(d.done)
 	defer t.Stop()
@@ -88,16 +98,14 @@ func (d *resolvFile) monitor(t *timeshim.Ticker) {
 			return
 		case <-t.C:
 			d.mu.Lock()
+			before := d.conflict
 			err := d.update(true, d.keepOwn)
-			conflict := d.conflict
+			waiting := before && d.conflict
 			d.mu.Unlock()
-			if err != nil {
+			if !waiting && (before || err != nil) {
 				select {
 				case d.changes <- struct{}{}:
 				default:
-				}
-				if conflict {
-					return
 				}
 			}
 		}
@@ -113,7 +121,7 @@ func (d *resolvFile) Close(context.Context) error {
 		<-d.done
 		d.stop = nil
 	}
-	d.conflict = false
+	d.conflict, d.pause = false, 0
 	d.lastRepair = time.Time{}
 	err := d.update(false, func(tag string, remove func() error) error {
 		if tag == d.tag {
@@ -267,13 +275,24 @@ func (d *resolvFile) reconcile(r *resolverText) error {
 	if d.registered {
 		now := d.clock.Now()
 		if !d.lastRepair.IsZero() && now.Sub(d.lastRepair) <= 2*routeLifetime {
-			d.conflict = true
+			d.giveWay(now)
 			return ErrResolvConfConflict
 		}
 	}
 	r.listeners = append(r.listeners, ours)
 	slices.SortFunc(r.listeners, func(a, b fileListener) int { return strings.Compare(a.tag, b.tag) })
 	return nil
+}
+
+// giveWay starts a pause. Keeping the file for as long as the last pause
+// starts over with a short one.
+func (d *resolvFile) giveWay(now time.Time) {
+	if d.pause == 0 || now.Sub(d.resume) > d.pause {
+		d.pause = conflictPause
+	} else {
+		d.pause = min(2*d.pause, conflictPauseMax)
+	}
+	d.conflict, d.resume = true, now.Add(d.pause)
 }
 
 func (d *resolvFile) keepOwn(tag string, remove func() error) error {
@@ -285,7 +304,10 @@ func (d *resolvFile) keepOwn(tag string, remove func() error) error {
 
 func (d *resolvFile) update(install bool, reap reapFunc) error {
 	if d.conflict {
-		return ErrResolvConfConflict
+		if d.clock.Now().Before(d.resume) {
+			return ErrResolvConfConflict
+		}
+		d.conflict = false
 	}
 	f, err := os.Open(d.path)
 	if err != nil {

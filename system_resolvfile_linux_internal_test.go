@@ -15,6 +15,7 @@ import (
 	"testing"
 	"testing/fstest"
 	"testing/synctest"
+	"time"
 
 	"github.com/djylb/timeshim"
 	"golang.org/x/sys/unix"
@@ -156,6 +157,72 @@ func TestResolverFileRewrite(t *testing.T) {
 		if err = s.Close(t.Context()); err != nil || f.read(t) != next {
 			t.Fatal(err, f.read(t))
 		}
+	})
+}
+
+func TestResolverFileConflictExpires(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFileFixture(t, serverLine(dnsLinkAddress(1)))
+		s := f.start(t, ownTag, resolverLoopback())
+		foreign, own := serverLine(dnsLinkAddress(2)), serverLine(resolverLoopback())
+		held := func() bool { return strings.HasPrefix(f.read(t), own) }
+		signaled := func() bool {
+			select {
+			case <-s.ResolvConf():
+				return true
+			default:
+				return false
+			}
+		}
+		// Lose the file, or the repair after a pause, to another writer.
+		lose := func() {
+			t.Helper()
+			f.write(t, foreign)
+			f.tick()
+			if held() || !signaled() {
+				t.Fatal("conflict not reported", f.read(t))
+			}
+		}
+		// The file stays alone for the whole pause, whoever asks.
+		pause := func(d time.Duration) {
+			t.Helper()
+			for range d/routeLifetime - 1 {
+				f.tick()
+				if held() || signaled() {
+					t.Fatal("repaired or reported during the pause")
+				}
+			}
+			if _, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}}); !errors.Is(err, ErrResolvConfConflict) {
+				t.Fatal(err)
+			}
+			f.tick()
+			if !held() || !signaled() {
+				t.Fatal("not repaired after the pause", f.read(t))
+			}
+		}
+		f.write(t, foreign)
+		f.tick()
+		for d := conflictPause; d < 2*conflictPauseMax; d *= 2 {
+			lose()
+			pause(min(d, conflictPauseMax))
+		}
+		lose()
+		pause(conflictPauseMax)
+		// The caller sees the repair, and the file is still watched.
+		if _, err := s.Install(t.Context(), InstallOptions{Suffixes: []string{otherZone}}); err != nil {
+			t.Fatal(err)
+		}
+		// Peace for as long as the last pause starts over.
+		f.clock.Advance(conflictPauseMax)
+		synctest.Wait()
+		f.write(t, foreign)
+		f.tick()
+		if !held() {
+			t.Fatal("no longer watched")
+		}
+		lose()
+		pause(conflictPause)
 	})
 }
 
