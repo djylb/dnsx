@@ -64,10 +64,10 @@ func (p *portStore) run(_ context.Context, in string) (string, error) {
 		switch f[0] {
 		case "list":
 			for key := range p.entries {
-				fmt.Fprintf(&out, "  subKey [0] = %s\n", key)
+				_, _ = fmt.Fprintf(&out, "  subKey [0] = %s\n", key)
 			}
 		case "d.add":
-			fmt.Fprintf(&entry, "  %s : %s\n", f[1], f[len(f)-1])
+			_, _ = fmt.Fprintf(&entry, "  %s : %s\n", f[1], f[len(f)-1])
 		case "add", "set":
 			if f[0] == "add" && p.entries[f[1]] != "" {
 				return "  Key already exists\n", nil
